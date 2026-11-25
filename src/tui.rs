@@ -1639,7 +1639,11 @@ impl Tooling {
             Err(why) => return (why, "Couldn't search: the call's arguments were wrong".to_string()),
         };
         let found = crate::search::run(&root, &args, self.budget());
-        let place = args.path.as_deref().map_or_else(String::new, |p| format!(" in {}", p));
+        let mut place = args.path.as_deref().map_or_else(String::new, |p| format!(" in {}", p));
+        let flags = args.flags();
+        if !flags.is_empty() {
+            place.push_str(&format!(" with {}", flags));
+        }
         let count = |n: usize, one: &str, many: &str| format!("{} {}", n, if n == 1 { one } else { many });
         let tally = match (found.files, args.files_only) {
             (0, _) => "no matches".to_string(),
@@ -9363,7 +9367,7 @@ mod tests {
 
         // A search of the project: at once, with no question, as a read.
         let grep = |id: &str, arguments: &str| chat::ToolCall { id: id.into(), name: "grep".into(), arguments: arguments.into() };
-        reply(&mut app, vec![grep("call_g1", r#"{"pattern": "fn main", "path": "src"}"#), grep("call_g2", "{}")]);
+        reply(&mut app, vec![grep("call_g1", r#"{"pattern": "FN MAIN", "path": "src", "-i": true}"#), grep("call_g2", "{}")]);
         assert!(app.ask.is_none() && app.commands.is_none());
         assert!(app.turn.is_some(), "the next round was sent");
         let rounds = &app.tooling.as_ref().unwrap().rounds;
@@ -9371,7 +9375,7 @@ mod tests {
         assert!(found.starts_with("src/main.rs\n1:fn main() {}"), "{}", found);
         assert!(rounds[rounds.len() - 1]["content"].as_str().unwrap().contains("no `pattern` given"));
         let Some(Entry::Reply(shown)) = app.entries.iter().rev().nth(1) else { panic!() };
-        assert!(shown.text.contains("\n\nSearched for `fn main` in src (1 match in 1 file)\n"), "{}", shown.text);
+        assert!(shown.text.contains("\n\nSearched for `FN MAIN` in src with -i (1 match in 1 file)\n"), "{}", shown.text);
 
         // Answered with nothing at all: asked once to go on, the reminder
         // on the last result, the files it read still sent.

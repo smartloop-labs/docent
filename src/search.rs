@@ -73,6 +73,40 @@ pub struct Args {
     pub max_count: Option<u64>,
 }
 
+impl Args {
+    /// The search's options as ripgrep's flags, for the line the reply
+    /// shows: `-i -t rust -g '*.rs'`; empty with none.
+    pub fn flags(&self) -> String {
+        let mut flags: Vec<String> = Vec::new();
+        for (on, flag) in [
+            (self.ignore_case, "-i"),
+            (self.fixed_strings, "-F"),
+            (self.word, "-w"),
+            (self.multiline, "-U"),
+            (self.files_only, "-l"),
+        ] {
+            if on {
+                flags.push(flag.to_string());
+            }
+        }
+        if self.before == self.after && self.before > 0 {
+            flags.push(format!("-C {}", self.before));
+        } else {
+            for (lines, flag) in [(self.before, "-B"), (self.after, "-A")] {
+                if lines > 0 {
+                    flags.push(format!("{} {}", flag, lines));
+                }
+            }
+        }
+        if let Some(n) = self.max_count {
+            flags.push(format!("-m {}", n));
+        }
+        flags.extend(self.types.iter().map(|t| format!("-t {}", t)));
+        flags.extend(self.globs.iter().map(|g| format!("-g '{}'", g)));
+        flags.join(" ")
+    }
+}
+
 /// The search a call of `arguments` asks for, or what to tell the model.
 /// Takes ripgrep's short flags too (`-i`, `-C`, `-A`, `-B`), and
 /// `output_mode`, as models used to other grep tools give them.
@@ -403,6 +437,10 @@ mod tests {
         assert_eq!(a.types, vec!["rust", "py"]);
         assert_eq!((a.before, a.after), (2, 0));
         assert!(a.files_only);
+        assert_eq!(a.flags(), "-l -B 2 -t rust -t py");
+        let a = args(r#"{"pattern": "x", "ignore_case": true, "context": 3, "max_count": 4, "glob": ["*.rs", "!tests/**"]}"#).unwrap();
+        assert_eq!(a.flags(), "-i -C 3 -m 4 -g '*.rs' -g '!tests/**'");
+        assert_eq!(args(r#"{"pattern": "x"}"#).unwrap().flags(), "");
         assert!(args(r#"{"pattern": ""}"#).unwrap_err().contains("no `pattern` given"));
         assert!(args("{oops").unwrap_err().contains("aren't valid JSON"));
         assert_eq!(tool()["function"]["name"], TOOL);
