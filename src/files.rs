@@ -88,6 +88,66 @@ fn is_binary(path: &str) -> bool {
         .is_some_and(|ext| BINARIES.iter().any(|b| b.eq_ignore_ascii_case(ext)))
 }
 
+/// How searching the project treats a file or folder, by its name.
+#[derive(Debug, PartialEq)]
+pub enum Guard {
+    /// Searched.
+    Open,
+    /// Left out of a search of the folder above it, as build output,
+    /// dependencies or lockfiles only bury the project's own code; still
+    /// searched when asked for by its path or a glob.
+    Noise,
+    /// Never searched, however it's asked for: it may hold keys, tokens or
+    /// passwords, or a repository's own history and config.
+    Secret,
+}
+
+/// Folders searched never: version control, and where keys and logins
+/// are kept.
+const SECRET_DIRS: [&str; 8] = [".git", ".hg", ".svn", ".ssh", ".aws", ".gnupg", ".docker", ".kube"];
+/// Files searched never, by their whole name.
+const SECRET_FILES: [&str; 8] =
+    [".npmrc", ".pypirc", ".netrc", ".git-credentials", ".htpasswd", ".pgpass", "id_rsa", "id_ed25519"];
+/// Files searched never, by how their name ends.
+const SECRET_ENDINGS: [&str; 9] = [".pem", ".key", ".p12", ".pfx", ".keystore", ".jks", ".tfstate", ".tfstate.backup", ".kdbx"];
+/// Endings of a `.env` file that holds no secrets, only their names.
+const ENV_EXAMPLES: [&str; 4] = [".example", ".sample", ".template", ".dist"];
+/// Folders left out of a search besides `SKIPPED`: tools' caches and
+/// state.
+const NOISE_DIRS: [&str; 10] =
+    [".idea", ".gradle", ".next", ".cache", "Pods", ".terraform", ".tox", ".mypy_cache", ".pytest_cache", ".turbo"];
+/// Lockfiles: long, generated, and matching every dependency's name.
+const LOCKFILES: [&str; 7] =
+    ["Cargo.lock", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "Gemfile.lock", "composer.lock"];
+/// Endings of generated files: minified code and source maps.
+const NOISE_ENDINGS: [&str; 3] = [".min.js", ".min.css", ".map"];
+
+/// How a search treats the file or folder `name`.
+pub fn guard(name: &str, is_dir: bool) -> Guard {
+    let lower = name.to_lowercase();
+    if is_dir {
+        if SECRET_DIRS.contains(&lower.as_str()) {
+            return Guard::Secret;
+        }
+        if SKIPPED.contains(&name) || NOISE_DIRS.contains(&name) {
+            return Guard::Noise;
+        }
+        return Guard::Open;
+    }
+    let env = lower == ".env"
+        || ((lower.starts_with(".env.") || lower.ends_with(".env")) && !ENV_EXAMPLES.iter().any(|e| lower.ends_with(e)));
+    let key = SECRET_FILES.iter().any(|f| lower == *f || (f.starts_with("id_") && lower.starts_with(f)))
+        || SECRET_ENDINGS.iter().any(|e| lower.ends_with(e))
+        || (lower.starts_with("credentials") && lower.ends_with(".json"));
+    if env || key {
+        return Guard::Secret;
+    }
+    if LOCKFILES.contains(&name) || NOISE_ENDINGS.iter().any(|e| lower.ends_with(e)) {
+        return Guard::Noise;
+    }
+    Guard::Open
+}
+
 /// Most of the project's files listed for the agent.
 const LISTED: usize = 200;
 /// Characters of file contents sent with a prompt when nothing better is
@@ -2682,6 +2742,26 @@ mod tests {
         fs::write(dir.path().join("notes.md"), "hi").unwrap();
         assert!(!is_empty_folder(dir.path()));
         assert!(!is_empty_folder(&dir.path().join("missing")));
+    }
+
+    #[test]
+    fn searching_keeps_out_secrets_and_sets_aside_noise() {
+        for secret in [".env", ".env.local", "prod.env", "server.PEM", "id_rsa", "id_ed25519.pub", "credentials-prod.json", ".npmrc"] {
+            assert_eq!(guard(secret, false), Guard::Secret, "{}", secret);
+        }
+        for dir in [".git", ".ssh", ".aws"] {
+            assert_eq!(guard(dir, true), Guard::Secret, "{}", dir);
+        }
+        for open in [".env.example", "env.rs", "keyboard.rs", "monkey.rs", "credentials.rs", "Cargo.toml"] {
+            assert_eq!(guard(open, false), Guard::Open, "{}", open);
+        }
+        for noise in ["Cargo.lock", "app.min.js", "app.js.map"] {
+            assert_eq!(guard(noise, false), Guard::Noise, "{}", noise);
+        }
+        assert_eq!(guard("node_modules", true), Guard::Noise);
+        assert_eq!(guard(".github", true), Guard::Open);
+        // A file named like a folder that's skipped is still searched.
+        assert_eq!(guard("build", false), Guard::Open);
     }
 
     #[test]

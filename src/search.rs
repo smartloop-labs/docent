@@ -1,0 +1,526 @@
+//! The `grep` tool: the model searches the project's files for a pattern,
+//! as it would with ripgrep, without a shell command to approve.
+//!
+//! It's ripgrep's own engine, run in process: `ignore` walks the folder,
+//! keeping to `.gitignore`, and `grep-searcher` finds the lines. Docent
+//! decides what it reaches: only the project folder, never a file
+//! `files::guard` calls secret, and build output, dependencies and
+//! lockfiles only when asked for by path or glob. Its arguments are named
+//! after ripgrep's flags, which models already know, with none of the ones
+//! that run commands or reach outside the folder.
+
+use std::io;
+use std::path::Path;
+
+use grep_regex::RegexMatcherBuilder;
+use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkContextKind, SinkMatch};
+use ignore::overrides::OverrideBuilder;
+use ignore::types::TypesBuilder;
+
+use crate::files::{self, Guard};
+
+/// The tool's name, as the model calls it.
+pub const TOOL: &str = "grep";
+/// Most matching lines one search gives back.
+const MOST_MATCHES: usize = 200;
+/// Most characters of one line shown: a minified file's line is cut.
+const LINE_MAX: usize = 300;
+/// Most lines of context around a match.
+const MOST_CONTEXT: usize = 5;
+
+/// The tool, as offered to the model.
+pub fn tool() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": TOOL,
+            "description": "Search the project's files for a regex, as ripgrep does, to find where something is defined or used. Returns matching lines with their paths and line numbers, grouped by file. Respects .gitignore and leaves out build output, dependencies and secret files. Read what it finds with `explore`, by the lines around a match. Use this rather than rg or grep through the shell.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "The regex to search for (Rust regex syntax, as ripgrep's); literal text with `fixed_strings`"},
+                    "path": {"type": "string", "description": "A file or folder to search, relative to the project folder; the whole project when left out"},
+                    "glob": {"type": "array", "items": {"type": "string"}, "description": "Only files matching these globs, as ripgrep's -g: `*.rs`, `src/**/*.ts`; a glob starting with `!` leaves files out"},
+                    "type": {"type": "string", "description": "Only files of this type, as ripgrep's -t: `rust`, `py`, `js`, `ts`, `go`, …"},
+                    "ignore_case": {"type": "boolean", "description": "Match case-insensitively (-i)"},
+                    "fixed_strings": {"type": "boolean", "description": "Treat the pattern as literal text, not a regex (-F)"},
+                    "word_regexp": {"type": "boolean", "description": "Match whole words only (-w)"},
+                    "context": {"type": "integer", "description": "Lines of context to show before and after each match (-C), at most 5"},
+                    "files_with_matches": {"type": "boolean", "description": "Give only the paths of files that match (-l)"},
+                    "multiline": {"type": "boolean", "description": "Let the pattern match across lines (-U)"},
+                    "max_count": {"type": "integer", "description": "Most matching lines per file (-m)"},
+                },
+                "required": ["pattern"],
+            },
+        },
+    })
+}
+
+/// A search, as a call's arguments ask for it.
+#[derive(Debug, Default, PartialEq)]
+pub struct Args {
+    pub pattern: String,
+    pub path: Option<String>,
+    pub globs: Vec<String>,
+    pub types: Vec<String>,
+    pub ignore_case: bool,
+    pub fixed_strings: bool,
+    pub word: bool,
+    pub before: usize,
+    pub after: usize,
+    pub files_only: bool,
+    pub multiline: bool,
+    pub max_count: Option<u64>,
+}
+
+/// The search a call of `arguments` asks for, or what to tell the model.
+/// Takes ripgrep's short flags too (`-i`, `-C`, `-A`, `-B`), and
+/// `output_mode`, as models used to other grep tools give them.
+pub fn args(arguments: &str) -> Result<Args, String> {
+    let a: serde_json::Value = serde_json::from_str(arguments)
+        .map_err(|e| format!("Error: the arguments aren't valid JSON ({}); give {{\"pattern\": \"...\"}}.", e))?;
+    let Some(pattern) = a["pattern"].as_str().filter(|p| !p.is_empty()) else {
+        return Err("Error: no `pattern` given; give {\"pattern\": \"...\"}.".to_string());
+    };
+    let flag = |names: &[&str]| names.iter().any(|n| a[*n].as_bool() == Some(true));
+    let number = |names: &[&str]| names.iter().find_map(|n| a[*n].as_u64());
+    let list = |name: &str| -> Vec<String> {
+        match &a[name] {
+            serde_json::Value::String(one) => vec![one.clone()],
+            serde_json::Value::Array(many) => many.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+            _ => Vec::new(),
+        }
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+    };
+    let context = number(&["context", "-C"]).unwrap_or(0) as usize;
+    let side = |name: &str| number(&[name]).map_or(context, |n| n as usize).min(MOST_CONTEXT);
+    let path = a["path"].as_str().map(str::trim).filter(|p| !p.is_empty() && *p != "." && *p != "./");
+    Ok(Args {
+        pattern: pattern.to_string(),
+        path: path.map(str::to_string),
+        globs: list("glob"),
+        types: list("type"),
+        ignore_case: flag(&["ignore_case", "-i"]),
+        fixed_strings: flag(&["fixed_strings", "-F"]),
+        word: flag(&["word_regexp", "-w"]),
+        before: side("-B"),
+        after: side("-A"),
+        files_only: flag(&["files_with_matches", "-l"]) || a["output_mode"].as_str() == Some("files_with_matches"),
+        multiline: flag(&["multiline", "-U"]),
+        max_count: number(&["max_count", "-m"]).filter(|n| *n > 0),
+    })
+}
+
+/// What a search found: the text for the model, and how much it found,
+/// for the line the reply shows.
+#[derive(Debug)]
+pub struct Found {
+    pub text: String,
+    pub matches: usize,
+    pub files: usize,
+}
+
+/// The lines one file matched, as they're gathered, and what's left of the
+/// search's room for them.
+struct Lines<'a> {
+    text: String,
+    matches: usize,
+    room: &'a mut usize,
+    left: &'a mut usize,
+    /// The last line number written, to tell where context breaks.
+    last: Option<u64>,
+    /// Only whether the file matches is wanted, not its lines.
+    files_only: bool,
+}
+
+impl Lines<'_> {
+    /// Add line `number` of `bytes`, `sep` after its number: `:` for a
+    /// match, `-` for context. False once the search's room is spent.
+    fn line(&mut self, number: u64, bytes: &[u8], sep: char) -> bool {
+        if *self.room == 0 {
+            return false;
+        }
+        if let Some(last) = self.last
+            && number > last + 1
+        {
+            self.text.push_str("--\n");
+        }
+        self.last = Some(number);
+        let line = String::from_utf8_lossy(bytes);
+        let line = line.trim_end_matches(['\n', '\r']);
+        let shown = match line.char_indices().nth(LINE_MAX) {
+            Some((at, _)) => format!("{}  [line cut]", &line[..at]),
+            None => line.to_string(),
+        };
+        let row = format!("{}{}{}\n", number, sep, shown);
+        *self.room = self.room.saturating_sub(row.len());
+        self.text.push_str(&row);
+        true
+    }
+}
+
+impl Sink for Lines<'_> {
+    type Error = io::Error;
+
+    fn matched(&mut self, _: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, io::Error> {
+        if self.files_only {
+            self.matches += 1;
+            return Ok(false);
+        }
+        let first = mat.line_number().unwrap_or(0);
+        // A multiline match spans lines: each is shown, each counts.
+        for (i, line) in mat.lines().enumerate() {
+            if *self.left == 0 || !self.line(first + i as u64, line, ':') {
+                return Ok(false);
+            }
+            *self.left -= 1;
+            self.matches += 1;
+        }
+        Ok(true)
+    }
+
+    fn context(&mut self, _: &Searcher, context: &SinkContext<'_>) -> Result<bool, io::Error> {
+        if matches!(context.kind(), SinkContextKind::Other) {
+            return Ok(true);
+        }
+        Ok(self.line(context.line_number().unwrap_or(0), context.bytes(), '-'))
+    }
+}
+
+/// Search the project at `root` as `args` ask, giving back at most
+/// `budget` characters. Never fails: why it couldn't search is the
+/// result, so the model can ask again.
+pub fn run(root: &Path, args: &Args, budget: usize) -> Found {
+    let refused = |text: String| Found { text, matches: 0, files: 0 };
+    let (shown, start) = match &args.path {
+        None => (".".to_string(), root.to_path_buf()),
+        Some(asked) => match files::resolve(root, asked) {
+            Ok((path, full)) => (path, full),
+            Err(why) => return refused(format!("Error: `{}` isn't searched; {}.", asked, why)),
+        },
+    };
+    if args.path.is_some() {
+        if !start.exists() {
+            return refused(format!("Error: there's no `{}` in the project folder.", shown));
+        }
+        // A secret named by its path, or one inside it, stays shut.
+        let parts: Vec<&str> = shown.split('/').collect();
+        let secret = parts.iter().enumerate().any(|(i, name)| {
+            let is_dir = i + 1 < parts.len() || start.is_dir();
+            files::guard(name, is_dir) == Guard::Secret
+        });
+        if secret {
+            return refused(format!("Error: `{}` isn't searched: it may hold secrets, such as keys or passwords.", shown));
+        }
+    }
+
+    let matcher = RegexMatcherBuilder::new()
+        .case_insensitive(args.ignore_case)
+        .fixed_strings(args.fixed_strings)
+        .word(args.word)
+        .multi_line(args.multiline)
+        .dot_matches_new_line(args.multiline)
+        .line_terminator(if args.multiline { None } else { Some(b'\n') })
+        .build(&args.pattern);
+    let matcher = match matcher {
+        Ok(m) => m,
+        Err(e) => {
+            return refused(format!(
+                "Error: `{}` isn't a valid regex ({}). Escape characters such as `(` and `[` with `\\`, or set \
+                 `fixed_strings` to search for the text as it is.",
+                args.pattern, e
+            ));
+        }
+    };
+
+    let mut overrides = OverrideBuilder::new(root);
+    for glob in &args.globs {
+        if let Err(e) = overrides.add(glob) {
+            return refused(format!("Error: `{}` isn't a valid glob ({}).", glob, e));
+        }
+    }
+    let overrides = match overrides.build() {
+        Ok(o) => o,
+        Err(e) => return refused(format!("Error: the globs aren't valid ({}).", e)),
+    };
+    let mut types = TypesBuilder::new();
+    types.add_defaults();
+    for name in &args.types {
+        types.select(name);
+    }
+    let types = match types.build() {
+        Ok(t) => t,
+        Err(e) => return refused(format!("Error: {}; give one of ripgrep's types, such as `rust`, `py` or `ts`.", e)),
+    };
+
+    // Noise is searched when a glob names it; never a secret, nor a
+    // repository's history.
+    let globbed = overrides.clone();
+    let walk = ignore::WalkBuilder::new(&start)
+        .require_git(false)
+        .hidden(false)
+        .overrides(overrides)
+        .types(types)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .filter_entry(move |e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            let is_dir = e.file_type().is_some_and(|t| t.is_dir());
+            match files::guard(&e.file_name().to_string_lossy(), is_dir) {
+                Guard::Open => true,
+                Guard::Secret => false,
+                Guard::Noise => !is_dir && globbed.matched(e.path(), false).is_whitelist(),
+            }
+        })
+        .build();
+
+    let mut searcher = SearcherBuilder::new()
+        .line_number(true)
+        .multi_line(args.multiline)
+        .before_context(if args.files_only { 0 } else { args.before })
+        .after_context(if args.files_only { 0 } else { args.after })
+        .binary_detection(BinaryDetection::quit(0))
+        .max_matches(if args.files_only { Some(1) } else { args.max_count })
+        .build();
+
+    let (mut text, mut matches, mut files) = (String::new(), 0, 0);
+    let mut room = budget;
+    let mut left = MOST_MATCHES;
+    let mut errors = Vec::new();
+    let mut full = false;
+    for entry in walk {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                errors.push(e.to_string());
+                continue;
+            }
+        };
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        if room == 0 || left == 0 {
+            full = true;
+            break;
+        }
+        let path = entry.path().strip_prefix(root).unwrap_or(entry.path()).to_string_lossy().replace('\\', "/");
+        let mut lines = Lines { text: String::new(), matches: 0, room: &mut room, left: &mut left, last: None, files_only: args.files_only };
+        if let Err(e) = searcher.search_path(&matcher, entry.path(), &mut lines) {
+            errors.push(format!("{}: {}", path, e));
+            continue;
+        }
+        if lines.matches == 0 {
+            continue;
+        }
+        files += 1;
+        matches += lines.matches;
+        if args.files_only {
+            room = room.saturating_sub(path.len() + 1);
+            text.push_str(&format!("{}\n", path));
+        } else {
+            text.push_str(&format!("{}\n{}\n", path, lines.text));
+        }
+    }
+    full |= room == 0 || left == 0;
+
+    let place = if shown == "." { "the project".to_string() } else { format!("`{}`", shown) };
+    if files == 0 {
+        let mut text = format!("No matches for `{}` in {}.", args.pattern, place);
+        if !args.fixed_strings && args.pattern.contains(['(', '[', '{', '\\', '*', '+', '?', '|']) {
+            text.push_str(" The pattern is a regex; set `fixed_strings` to search for the text as it is.");
+        }
+        if !errors.is_empty() {
+            text.push_str(&format!(" Some files couldn't be read: {}.", errors.iter().take(3).cloned().collect::<Vec<_>>().join("; ")));
+        }
+        return Found { text, matches: 0, files: 0 };
+    }
+    let mut text = text.trim_end().to_string();
+    text.push('\n');
+    if full {
+        text.push_str(&format!(
+            "\nStopped at {} matching lines in {} files, as much as one search gives back: there may be more. \
+             Narrow it with a `path`, a `glob` or a more exact pattern, or set `files_with_matches` to see which \
+             files match.\n",
+            matches, files
+        ));
+    }
+    if !args.files_only {
+        text.push_str(&format!(
+            "\nRead around a match with `{}` and the lines you need, as `path:START-END`.\n",
+            files::EXPLORE_TOOL
+        ));
+    }
+    Found { text, matches, files }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// A small project: code, a dependency, build output, a lockfile,
+    /// secrets and a repository.
+    fn project() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: &str| {
+            let full = dir.path().join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, text).unwrap();
+        };
+        write("Cargo.toml", "[package]\nname = \"t\"\n");
+        write("src/main.rs", "fn main() {\n    let budget = budget_for(None);\n    println!(\"{}\", budget);\n}\n");
+        write("src/lib.rs", "pub fn budget_for(w: Option<u64>) -> usize {\n    0\n}\n");
+        write("web/app.ts", "export const Budget = 1;\n");
+        write("node_modules/dep/index.js", "budget_for()\n");
+        write("target/debug/out.rs", "budget_for\n");
+        write("Cargo.lock", "name = \"budget_for\"\n");
+        write(".env", "BUDGET_FOR_KEY=hunter2\n");
+        write(".env.example", "BUDGET_FOR_KEY=\n");
+        write("certs/server.pem", "budget_for secret\n");
+        write(".git/config", "budget_for = token\n");
+        write(".github/workflows/ci.yml", "run: cargo test budget_for\n");
+        dir
+    }
+
+    fn search(dir: &Path, arguments: &str) -> Found {
+        run(dir, &args(arguments).unwrap(), files::DEFAULT_BUDGET)
+    }
+
+    #[test]
+    fn a_call_gives_its_search() {
+        let a = args(r#"{"pattern": "fn (\\w+)", "path": " src ", "glob": "*.rs", "-i": true, "-C": 9}"#).unwrap();
+        assert_eq!(a.pattern, "fn (\\w+)");
+        assert_eq!(a.path.as_deref(), Some("src"));
+        assert_eq!(a.globs, vec!["*.rs"]);
+        assert!(a.ignore_case);
+        assert_eq!((a.before, a.after), (MOST_CONTEXT, MOST_CONTEXT));
+        let a = args(r#"{"pattern": "x", "path": ".", "type": ["rust", "py"], "context": 2, "-A": 0, "output_mode": "files_with_matches"}"#).unwrap();
+        assert_eq!(a.path, None);
+        assert_eq!(a.types, vec!["rust", "py"]);
+        assert_eq!((a.before, a.after), (2, 0));
+        assert!(a.files_only);
+        assert!(args(r#"{"pattern": ""}"#).unwrap_err().contains("no `pattern` given"));
+        assert!(args("{oops").unwrap_err().contains("aren't valid JSON"));
+        assert_eq!(tool()["function"]["name"], TOOL);
+    }
+
+    #[test]
+    fn finds_lines_by_file_with_their_numbers() {
+        let dir = project();
+        let found = search(dir.path(), r#"{"pattern": "budget_for"}"#);
+        assert!(found.text.contains("src/lib.rs\n1:pub fn budget_for"), "{}", found.text);
+        assert!(found.text.contains("src/main.rs\n2:    let budget = budget_for(None);"), "{}", found.text);
+        // Hidden files are searched, as CI config is code too.
+        assert!(found.text.contains(".github/workflows/ci.yml\n1:run: cargo test budget_for"), "{}", found.text);
+        assert!(found.text.contains("`explore`"), "{}", found.text);
+        assert_eq!((found.matches, found.files), (3, 3), "{}", found.text);
+    }
+
+    #[test]
+    fn never_searches_secrets_dependencies_build_output_or_the_repository() {
+        let dir = project();
+        let found = search(dir.path(), r#"{"pattern": "budget_for", "ignore_case": true}"#);
+        for left_out in ["node_modules", "target/", "Cargo.lock", ".env\n", "server.pem", ".git/", "hunter2", "token"] {
+            assert!(!found.text.contains(left_out), "{} in {}", left_out, found.text);
+        }
+        // An example `.env` names the keys and holds none.
+        assert!(found.text.contains(".env.example"), "{}", found.text);
+        // Asked for by path, a secret stays shut, and noise opens.
+        for secret in [".env", ".git", ".git/config", "certs/server.pem"] {
+            let found = search(dir.path(), &format!(r#"{{"pattern": "budget_for", "path": "{}"}}"#, secret));
+            assert!(found.text.contains("may hold secrets"), "{}: {}", secret, found.text);
+        }
+        let found = search(dir.path(), r#"{"pattern": "budget_for", "path": "node_modules/dep"}"#);
+        assert!(found.text.contains("node_modules/dep/index.js\n1:budget_for()"), "{}", found.text);
+        let found = search(dir.path(), r#"{"pattern": "budget_for", "path": "Cargo.lock"}"#);
+        assert!(found.text.contains("Cargo.lock\n1:"), "{}", found.text);
+        // So does a lockfile a glob names, but not a secret.
+        let found = search(dir.path(), r#"{"pattern": "budget_for", "glob": ["*.lock", "*.pem"]}"#);
+        assert!(found.text.contains("Cargo.lock"), "{}", found.text);
+        assert!(!found.text.contains("server.pem") && !found.text.contains("src/"), "{}", found.text);
+    }
+
+    #[test]
+    fn keeps_inside_the_project_folder() {
+        let dir = project();
+        for outside in ["../", "/etc", "src/../../x"] {
+            let found = search(dir.path(), &format!(r#"{{"pattern": "root", "path": "{}"}}"#, outside));
+            assert!(found.text.contains("isn't searched; give a path relative"), "{}: {}", outside, found.text);
+        }
+        let found = search(dir.path(), r#"{"pattern": "x", "path": "nope"}"#);
+        assert!(found.text.contains("there's no `nope`"), "{}", found.text);
+        // The folder's full path, as the prompt shows it, is inside it.
+        let full = dir.path().join("src").to_string_lossy().into_owned();
+        let found = search(dir.path(), &serde_json::json!({"pattern": "budget_for", "path": full}).to_string());
+        assert!(found.text.contains("src/lib.rs"), "{}", found.text);
+        #[cfg(unix)]
+        {
+            let elsewhere = tempfile::tempdir().unwrap();
+            fs::write(elsewhere.path().join("secret.txt"), "budget_for\n").unwrap();
+            std::os::unix::fs::symlink(elsewhere.path(), dir.path().join("link")).unwrap();
+            let found = search(dir.path(), r#"{"pattern": "budget_for", "path": "link"}"#);
+            assert!(found.text.contains("leads outside"), "{}", found.text);
+            // Nor does a search of the whole folder follow it.
+            let found = search(dir.path(), r#"{"pattern": "budget_for"}"#);
+            assert!(!found.text.contains("secret.txt"), "{}", found.text);
+        }
+    }
+
+    #[test]
+    fn takes_ripgreps_flags() {
+        let dir = project();
+        let found = search(dir.path(), r#"{"pattern": "budget", "glob": "*.ts", "ignore_case": true}"#);
+        assert!(found.text.contains("web/app.ts\n1:export const Budget"), "{}", found.text);
+        assert_eq!(found.files, 1, "{}", found.text);
+        let found = search(dir.path(), r#"{"pattern": "budget_for", "type": "rust"}"#);
+        assert_eq!(found.files, 2, "{}", found.text);
+        let found = search(dir.path(), r#"{"pattern": "budget_for", "glob": "!*.yml"}"#);
+        assert!(!found.text.contains("ci.yml") && found.text.contains("src/lib.rs"), "{}", found.text);
+        let found = search(dir.path(), r#"{"pattern": "budget_for(None)", "fixed_strings": true}"#);
+        assert_eq!(found.matches, 1, "{}", found.text);
+        let found = search(dir.path(), r#"{"pattern": "budget", "word_regexp": true, "path": "src"}"#);
+        assert!(found.text.contains("src/main.rs\n2:") && !found.text.contains("lib.rs"), "{}", found.text);
+        let found = search(dir.path(), r#"{"pattern": "budget_for", "files_with_matches": true, "path": "src"}"#);
+        assert_eq!(found.text.lines().take(2).collect::<Vec<_>>(), ["src/lib.rs", "src/main.rs"], "{}", found.text);
+        let found = search(dir.path(), r#"{"pattern": "let budget", "context": 1}"#);
+        assert!(found.text.contains("src/main.rs\n1-fn main() {\n2:    let budget"), "{}", found.text);
+        assert!(found.text.contains("\n3-    println!"), "{}", found.text);
+        let found = search(dir.path(), r#"{"pattern": "main\\(\\) \\{\\n    let", "multiline": true}"#);
+        assert!(found.text.contains("1:fn main() {\n2:    let budget"), "{}", found.text);
+        assert!(search(dir.path(), r#"{"pattern": "x", "type": "nolang"}"#).text.contains("ripgrep's types"));
+    }
+
+    #[test]
+    fn says_why_it_found_nothing() {
+        let dir = project();
+        let found = search(dir.path(), r#"{"pattern": "budget_for(Some"}"#);
+        assert!(found.text.contains("isn't a valid regex") && found.text.contains("fixed_strings"), "{}", found.text);
+        let found = search(dir.path(), r#"{"pattern": "nothing_like_this", "path": "src"}"#);
+        assert_eq!(found.text, "No matches for `nothing_like_this` in `src`.");
+        let found = search(dir.path(), r#"{"pattern": "nothing+like"}"#);
+        assert!(found.text.contains("The pattern is a regex"), "{}", found.text);
+    }
+
+    #[test]
+    fn stops_at_its_limits_and_cuts_long_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let many: String = (0..300).map(|i| format!("hit {}\n", i)).collect();
+        fs::write(dir.path().join("many.txt"), &many).unwrap();
+        fs::write(dir.path().join("wide.js"), format!("hit {}\n", "x".repeat(5_000))).unwrap();
+        fs::write(dir.path().join("blob.bin"), b"hit\0\x01\x02").unwrap();
+        let found = search(dir.path(), r#"{"pattern": "hit"}"#);
+        assert_eq!(found.matches, MOST_MATCHES, "{}", found.text);
+        assert!(found.text.contains("Stopped at 200 matching lines"), "{}", found.text);
+        let found = search(dir.path(), r#"{"pattern": "hit", "path": "wide.js"}"#);
+        assert!(found.text.contains("[line cut]") && found.text.len() < 1_000, "{}", found.text);
+        assert_eq!(search(dir.path(), r#"{"pattern": "hit", "path": "blob.bin"}"#).files, 0);
+        let found = search(dir.path(), r#"{"pattern": "hit", "max_count": 2, "path": "many.txt"}"#);
+        assert_eq!(found.matches, 2, "{}", found.text);
+        let found = run(dir.path(), &args(r#"{"pattern": "hit"}"#).unwrap(), 200);
+        assert!(found.text.contains("Stopped at") && found.matches < 30, "{}", found.text);
+    }
+}

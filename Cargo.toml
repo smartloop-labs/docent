@@ -51,6 +51,8 @@ similar = "3.2.1"
 opentelemetry = { version = "0.33", default-features = false, features = ["metrics", "logs"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["metrics", "logs"] }
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["metrics", "logs", "http-proto", "http-json", "reqwest-blocking-client"] }
+grep-regex = "0.1.15"
+grep-searcher = "0.1.18"
 
 # To end a shell command's whole process group on /stop, and on quitting.
 [target.'cfg(unix)'.dependencies]
