@@ -24,6 +24,7 @@ mod media;
 mod prerun;
 mod progress;
 mod remote;
+mod search;
 mod sessions;
 mod shellwrite;
 mod skills;
