@@ -228,7 +228,7 @@ pub fn bash_tool() -> serde_json::Value {
         "type": "function",
         "function": {
             "name": TOOL_NAME,
-            "description": format!("{} and return its output (stdout+stderr, exit code). Use it to look around the project, build, test, or run git. Don't use it to look things up on the web (no curl or wget for docs, APIs, pages or search): call `web_search` to search and `web_fetch` to read a page by its URL. Never use it to create or change files (no cat > file, heredocs, sed -i, tee, or echo >): write new files whole and change existing ones in your reply, as the instructions describe.", what),
+            "description": format!("{} and return its output (stdout+stderr, exit code). Use it to build, test, or run git; search the code with `grep` and read files with `explore`, not through the shell. Don't use it to look things up on the web (no curl or wget for docs, APIs, pages or search): call `web_search` to search and `web_fetch` to read a page by its URL. Never use it to create or change files (no cat > file, heredocs, sed -i, tee, or echo >): write new files whole and change existing ones in your reply, as the instructions describe.", what),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -253,7 +253,7 @@ pub fn explore_tool() -> serde_json::Value {
         "type": "function",
         "function": {
             "name": crate::files::EXPLORE_TOOL,
-            "description": "Read the project's files. With no `paths`, returns an overview of the codebase: what kind of project it is, its files with their sizes, and its manifests and README. With `paths`, returns those files' contents with line numbers (a folder lists its files).",
+            "description": "Read the project's files. With no `paths`, returns an overview of the codebase: what kind of project it is, its files with their sizes, and its manifests and README. With `paths`, returns those files' contents with line numbers (a folder lists its files). To find where something is, search with `grep` first.",
             "parameters": {
                 "type": "object",
                 "properties": {
