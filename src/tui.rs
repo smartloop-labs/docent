@@ -1530,6 +1530,13 @@ impl Tooling {
                     c.result = Some(done.result);
                     return c;
                 }
+                // Searching the project only reads too: done at once.
+                if call.name == crate::search::TOOL {
+                    let (result, note) = self.grep(&call.arguments);
+                    shown.push_str(&format!("\n\n{}\n", note));
+                    c.result = Some(result);
+                    return c;
+                }
                 match bash_command(&call.name, &call.arguments) {
                     Ok((command, description)) => {
                         let note = description.map_or_else(String::new, |d| format!("# {}\n", d.replace('\n', " ")));
@@ -1557,7 +1564,7 @@ impl Tooling {
     /// already of files that haven't changed, the agent is told so, and
     /// `UNREAD_CALLS` of those running stop the rounds.
     fn explore(&mut self, arguments: &str) -> (String, String) {
-        let Some(root) = self.sent.files_dir.clone().or_else(|| self.sent.cwd.clone()) else {
+        let Some(root) = self.root() else {
             return ("Error: there's no project folder to read.".to_string(), "No folder to read".to_string());
         };
         let paths = match explore_paths(arguments) {
@@ -1586,11 +1593,10 @@ impl Tooling {
             self.read_nothing();
             return (told, format!("{} came with the message", given.iter().map(|p| p.trim()).collect::<Vec<_>>().join(", ")));
         }
-        let budget = if self.sent.budget == 0 { files::DEFAULT_BUDGET } else { self.sent.budget };
         // The turn's reads are a walk: lines given aren't given again
         // straight after, nor a third time, while their file is as it
         // was, so a model can't go round the same ones for ever.
-        let read = files::explore_walk(&root, &paths, budget, &mut self.seen);
+        let read = files::explore_walk(&root, &paths, self.budget(), &mut self.seen);
         let shown: Vec<&str> = paths.iter().map(|p| p.trim()).take(6).collect();
         let more = if paths.len() > 6 { format!(" and {} more", paths.len() - 6) } else { String::new() };
         if read.new == 0 {
@@ -1620,6 +1626,38 @@ impl Tooling {
                 self.unread
             ));
         }
+    }
+
+    /// Run a `grep` call of `arguments` in the turn's folder: what goes
+    /// back to the agent, and a line for the reply on what it searched.
+    fn grep(&self, arguments: &str) -> (String, String) {
+        let Some(root) = self.root() else {
+            return ("Error: there's no project folder to search.".to_string(), "No folder to search".to_string());
+        };
+        let args = match crate::search::args(arguments) {
+            Ok(args) => args,
+            Err(why) => return (why, "Couldn't search: the call's arguments were wrong".to_string()),
+        };
+        let found = crate::search::run(&root, &args, self.budget());
+        let place = args.path.as_deref().map_or_else(String::new, |p| format!(" in {}", p));
+        let count = |n: usize, one: &str, many: &str| format!("{} {}", n, if n == 1 { one } else { many });
+        let tally = match (found.files, args.files_only) {
+            (0, _) => "no matches".to_string(),
+            (files, true) => count(files, "file", "files"),
+            (files, false) => format!("{} in {}", count(found.matches, "match", "matches"), count(files, "file", "files")),
+        };
+        let pattern = args.pattern.replace('\n', " ");
+        (found.text, format!("Searched for `{}`{} ({})", pattern, place, tally))
+    }
+
+    /// The folder the turn's tools read and search.
+    fn root(&self) -> Option<std::path::PathBuf> {
+        self.sent.files_dir.clone().or_else(|| self.sent.cwd.clone())
+    }
+
+    /// Characters of the project one reading or search gives back.
+    fn budget(&self) -> usize {
+        if self.sent.budget == 0 { files::DEFAULT_BUDGET } else { self.sent.budget }
     }
 
     /// The call waiting to run `command`, not started yet.
@@ -1714,10 +1752,11 @@ fn bash_command(name: &str, arguments: &str) -> Result<(String, Option<String>),
     // `bash` by habit, on Windows too, runs as the tool offered there.
     if name != chat::TOOL_NAME && name != "bash" {
         return Err(format!(
-            "Error: there's no tool named `{}` to run here; the tools run here are `{}`, `{}`, `{}`, `{}` and `{}`.",
+            "Error: there's no tool named `{}` to run here; the tools run here are `{}`, `{}`, `{}`, `{}`, `{}` and `{}`.",
             name,
             chat::TOOL_NAME,
             files::EXPLORE_TOOL,
+            crate::search::TOOL,
             crate::media::IMAGE_TOOL,
             crate::media::PDF_READ_TOOL,
             crate::media::PDF_WRITE_TOOL
@@ -9321,6 +9360,18 @@ mod tests {
         let tooling = app.tooling.as_ref().unwrap();
         assert_eq!(tooling.sent.whole, ["src/main.rs"]);
         assert_eq!(app.turn.as_ref().unwrap().whole, ["src/main.rs"]);
+
+        // A search of the project: at once, with no question, as a read.
+        let grep = |id: &str, arguments: &str| chat::ToolCall { id: id.into(), name: "grep".into(), arguments: arguments.into() };
+        reply(&mut app, vec![grep("call_g1", r#"{"pattern": "fn main", "path": "src"}"#), grep("call_g2", "{}")]);
+        assert!(app.ask.is_none() && app.commands.is_none());
+        assert!(app.turn.is_some(), "the next round was sent");
+        let rounds = &app.tooling.as_ref().unwrap().rounds;
+        let found = rounds[rounds.len() - 2]["content"].as_str().unwrap();
+        assert!(found.starts_with("src/main.rs\n1:fn main() {}"), "{}", found);
+        assert!(rounds[rounds.len() - 1]["content"].as_str().unwrap().contains("no `pattern` given"));
+        let Some(Entry::Reply(shown)) = app.entries.iter().rev().nth(1) else { panic!() };
+        assert!(shown.text.contains("\n\nSearched for `fn main` in src (1 match in 1 file)\n"), "{}", shown.text);
 
         // Answered with nothing at all: asked once to go on, the reminder
         // on the last result, the files it read still sent.
