@@ -264,7 +264,8 @@ pub fn project_brief(root: &Path, kind: &str) -> String {
          its files. For what they and your own knowledge don't tell, or may have out of date, such as a \
          library's current API or an error message, call the `web_search` tool, and `web_fetch` to read a page by its URL, not curl or wget. To read its code, \
          call the `{tool}` tool when you need it: with no arguments for an overview of the codebase (its files, \
-         manifests and README), or with the `paths` to read. An image is opened with `{image}` and a PDF read \
+         manifests and README), or with the `paths` to read. To find where something is defined or used, call `{grep}` with a pattern \
+         rather than running rg or grep in the shell, then read around what it finds with `{tool}`. An image is opened with `{image}` and a PDF read \
          with `{pdf}`, not with `{tool}`; `{write}` makes a PDF. When I ask for code \
          or a change, answer with the code itself, not a description of it: change the project's files where the \
          request fits them, keeping what they already do unless I ask otherwise. Read only the parts of a large \
@@ -272,6 +273,7 @@ pub fn project_brief(root: &Path, kind: &str) -> String {
         kind,
         root.display(),
         tool = EXPLORE_TOOL,
+        grep = crate::search::TOOL,
         image = crate::media::IMAGE_TOOL,
         pdf = crate::media::PDF_READ_TOOL,
         write = crate::media::PDF_WRITE_TOOL,
@@ -344,7 +346,12 @@ pub fn explore_overview(root: &Path) -> String {
     if more || paths.len() > LISTED {
         let rest = paths.len().saturating_sub(LISTED);
         let rest = if more { format!("over {}", rest) } else { rest.to_string() };
-        text.push_str(&format!("- …and {} more; `ls` or `find` with the shell tool lists them\n", rest));
+        text.push_str(&format!(
+            "- …and {} more; `{}` with a folder's path lists its files, and `{}` finds code by a pattern\n",
+            rest,
+            EXPLORE_TOOL,
+            crate::search::TOOL
+        ));
     }
     let docs = MARKERS.iter().map(|(m, _)| *m).chain(READMES).filter(|p| root.join(p).is_file());
     let mut seen = Vec::new();
@@ -2777,6 +2784,7 @@ mod tests {
         assert!(text.contains("not a general question"), "{}", text);
         assert!(text.contains("call the `explore` tool when you need it"), "{}", text);
         assert!(!text.contains("Before you answer"), "{}", text);
+        assert!(text.contains("call `grep` with a pattern"), "{}", text);
         // None of the files' contents: the agent asks for them.
         assert!(!text.contains("fn main()") && !text.contains("[package]"), "{}", text);
     }
