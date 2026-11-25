@@ -426,6 +426,30 @@ pub(crate) fn within(root: &Path, path: &str) -> Option<String> {
     Some(rest.to_string_lossy().replace('\\', "/"))
 }
 
+/// A path the agent `asked` for, made safe to read under `root`: the path
+/// relative to `root`, with `/` separators, and the full path. Or why it
+/// isn't read, for the agent: it isn't relative and inside the folder, or
+/// it's a link leading outside it. The tools that read the project all
+/// take their paths through here.
+pub fn resolve(root: &Path, asked: &str) -> Result<(String, PathBuf), &'static str> {
+    // Models give back the folder's full path, as the prompt shows it:
+    // one inside the folder is read by its relative path.
+    let relative = within(root, asked);
+    let path = relative.as_deref().unwrap_or(asked).trim_end_matches('/');
+    let safe = !path.is_empty()
+        && Path::new(path).components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    if !safe {
+        return Err("give a path relative to the project folder, inside it");
+    }
+    let full = root.join(path);
+    // A link inside the folder to a file outside it isn't read either.
+    let real_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    if full.canonicalize().is_ok_and(|real| !real.starts_with(&real_root)) {
+        return Err("it leads outside the project folder");
+    }
+    Ok((path.to_string(), full))
+}
+
 /// `explore` with `paths`: each file's contents, numbered by line, as far as
 /// `budget` characters go, half of it at most for one file; a folder's
 /// files listed. Paths are relative to `root` and stay in it.
@@ -445,25 +469,16 @@ pub fn explore_walk(root: &Path, paths: &[String], budget: usize, seen: &mut See
     for asked in paths {
         let asked = asked.trim().trim_start_matches("./");
         let (path, lines) = explore_target(asked);
-        // Models give back the folder's full path, as the prompt shows it:
-        // one inside the folder is read by its relative path.
-        let relative = within(root, path);
-        let path = relative.as_deref().unwrap_or(path).trim_end_matches('/');
-        let safe = !path.is_empty()
-            && Path::new(path).components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
-        if !safe {
-            text.push_str(&format!("\n`{}`: not read; give a path relative to the project folder, inside it\n", asked));
-            continue;
-        }
+        let (path, full) = match resolve(root, path) {
+            Ok(found) => found,
+            Err(why) => {
+                text.push_str(&format!("\n`{}`: not read; {}\n", asked, why));
+                continue;
+            }
+        };
+        let path = path.as_str();
         if is_binary(path) {
             text.push_str(&format!("\n`{}`: build output or debug symbols, not read\n", asked));
-            continue;
-        }
-        let full = root.join(path);
-        // A link inside the folder to a file outside it isn't read either.
-        let real_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        if full.canonicalize().is_ok_and(|real| !real.starts_with(&real_root)) {
-            text.push_str(&format!("\n`{}`: not read; it leads outside the project folder\n", asked));
             continue;
         }
         if full.is_dir() {
