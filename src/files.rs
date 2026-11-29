@@ -12,6 +12,7 @@
 //! Work that isn't a file, such as a commit, comes as a shell block with
 //! no path; `commands` finds those, and the TUI runs them in the folder.
 
+use crate::lookup::{self, unnumbered};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -359,7 +360,7 @@ pub fn explore_files(root: &Path, paths: &[String], budget: usize) -> Explored {
         let mut body = String::new();
         let mut shown_to = first.saturating_sub(1);
         for (i, line) in all.iter().enumerate().take(last).skip(first.saturating_sub(1)) {
-            let numbered = format!("{:>5}  {}\n", i + 1, line);
+            let numbered = lookup::numbered(i + 1, line);
             if body.len() + numbered.len() > limit {
                 break;
             }
@@ -384,10 +385,7 @@ pub fn explore_files(root: &Path, paths: &[String], budget: usize) -> Explored {
     if text.is_empty() {
         text = format!("No paths given; call `{}` with none for the overview, or with `paths` to read files.", EXPLORE_TOOL);
     } else {
-        text.push_str(
-            "\nThe numbers at the start of each line are for reference, not part of the file: leave them out of \
-             an edit's SEARCH and REPLACE lines.\n",
-        );
+        text.push_str(&format!("\n{}\n", lookup::NUMBERS_NOTE));
     }
     Explored { text: text.trim_start().to_string(), whole }
 }
@@ -1089,30 +1087,6 @@ fn replace_once(text: &str, edit: &Edit) -> Result<String, String> {
         }
     }
     found
-}
-
-/// `text` with the line numbers `explore` puts before each line taken off
-/// (`   12  code`), when every line that isn't blank has one; else none.
-fn unnumbered(text: &str) -> Option<String> {
-    let strip = |line: &str| -> Option<String> {
-        let rest = line.trim_start();
-        let digits = rest.find(|c: char| !c.is_ascii_digit())?;
-        (digits > 0 && rest[digits..].starts_with("  ")).then(|| rest[digits + 2..].to_string())
-    };
-    let mut out = Vec::new();
-    let mut numbered = false;
-    for line in text.lines() {
-        match strip(line) {
-            Some(rest) => {
-                numbered = true;
-                out.push(rest);
-            }
-            None if line.trim().is_empty() => out.push(String::new()),
-            None => return None,
-        }
-    }
-    let ends = if text.ends_with('\n') { "\n" } else { "" };
-    numbered.then(|| out.join("\n") + ends)
 }
 
 fn replace_exactly(text: &str, edit: &Edit) -> Result<String, String> {
@@ -2808,9 +2782,6 @@ mod tests {
         let found = extract_with(numbered, true, |_| Some(file.into()));
         assert!(found.failed.is_empty(), "{:?}", found.failed);
         assert_eq!(found.files[0].content, "let a = 1;\nlet b = 20;\n\nlet c = 3;\n");
-        // Code that only starts with a number is left as it is.
-        assert_eq!(unnumbered("10 items\n"), None);
-        assert_eq!(unnumbered("   7  x\n"), Some("x\n".to_string()));
         // The example the agent is shown applies.
         let example = EDIT_EXAMPLE.split_once("\n\n").unwrap().1;
         let app = "const speed = 3;\n\nfunction tick(x) {\n  return x + speed;\n}\n";
