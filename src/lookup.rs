@@ -77,6 +77,15 @@ impl Numbering {
         let ends = if text.ends_with('\n') { "\n" } else { "" };
         (last > 0).then(|| out.join("\n") + ends)
     }
+
+    /// `text` with the number off each line numbered so, the others kept
+    /// as they are: a REPLACE copied from numbered lines, with new lines
+    /// written in among them unnumbered.
+    fn strip_each(&self, text: &str) -> String {
+        let out: Vec<&str> = text.lines().map(|line| self.split(line).map_or(line, |(_, rest)| rest)).collect();
+        let ends = if text.ends_with('\n') { "\n" } else { "" };
+        out.join("\n") + ends
+    }
 }
 
 /// The path piped `rg -n` and `grep -n` put ahead of a match's number:
@@ -108,11 +117,11 @@ pub fn unnumbered(text: &str) -> Option<String> {
 }
 
 /// An edit's `search` and `replace` without the line numbers they were
-/// copied with, when its search has them; its replace loses those numbered
-/// the same way when every line of it that isn't blank has one.
+/// copied with, when its search has them; each line of its replace
+/// numbered the same way loses its number too.
 pub fn unnumbered_pair(search: &str, replace: &str) -> Option<(String, String)> {
     let (search, how) = numbering(search)?;
-    Some((search, how.strip(replace).unwrap_or_else(|| replace.to_string())))
+    Some((search, how.strip_each(replace)))
 }
 
 #[cfg(test)]
@@ -172,6 +181,16 @@ mod tests {
         // A group's break isn't a line of the file.
         assert_eq!(unnumbered("1:a\n--\n7:b\n"), None);
         assert_eq!(unnumbered("\n\n"), None);
+    }
+
+    #[test]
+    fn a_replace_loses_the_numbers_its_search_was_shown_with() {
+        let pair = unnumbered_pair("    3  a\n    4  b", "    3  a\n  new\n    4  b");
+        assert_eq!(pair, Some(("a\nb".to_string(), "a\n  new\nb".to_string())));
+        // Another style's numbers aren't its search's, and stay.
+        let pair = unnumbered_pair("1:a\n2:b", "1:a\n    7  c");
+        assert_eq!(pair, Some(("a\nb".to_string(), "a\n    7  c".to_string())));
+        assert_eq!(unnumbered_pair("a", "    1  b"), None);
     }
 
     #[test]

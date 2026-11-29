@@ -2780,6 +2780,11 @@ mod tests {
             assert!(found.failed.is_empty(), "{reply}: {:?}", found.failed);
             assert_eq!(found.files[0].content, want, "{reply}");
         }
+        // New lines in the REPLACE come with no number: the numbered ones
+        // still lose theirs, and none is written into the file.
+        let mixed = edit("    3  function tick(x) {\n    4    return x + speed;", "    3  function tick(x) {\n  x = clamp(x);\n    4    return x + speed;");
+        let found = extract_with(&mixed, true, |_| Some(file.into()));
+        assert_eq!(found.files[0].content, "const speed = 3;\n\nfunction tick(x) {\n  x = clamp(x);\n  return x + speed;\n}\n");
         // A line of the file that only looks numbered is found as it is.
         let found = extract_with(&edit("12:30 lunch", "13:00 lunch"), true, |_| Some("9:00 standup\n12:30 lunch\n".into()));
         assert_eq!(found.files[0].content, "9:00 standup\n13:00 lunch\n");
