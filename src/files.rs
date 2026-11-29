@@ -12,7 +12,7 @@
 //! Work that isn't a file, such as a commit, comes as a shell block with
 //! no path; `commands` finds those, and the TUI runs them in the folder.
 
-use crate::lookup::{self, unnumbered};
+use crate::lookup;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -777,6 +777,17 @@ impl Edit {
         let (search, replace) = at(dividers[0]);
         Edit { search, replace, splits: dividers[1..].iter().map(|&d| at(d)).collect() }
     }
+
+    /// The ways to read it, each a search and what goes in its place: as
+    /// given, split at each other divider, then each of those without the
+    /// line numbers `explore` shows, where it has them. None with an empty
+    /// search.
+    fn readings(&self) -> Vec<(String, String)> {
+        let given: Vec<(String, String)> =
+            std::iter::once((self.search.clone(), self.replace.clone())).chain(self.splits.iter().cloned()).collect();
+        let plain: Vec<(String, String)> = given.iter().filter_map(|(search, replace)| lookup::unnumbered_pair(search, replace)).collect();
+        given.into_iter().chain(plain).filter(|(search, _)| !search.trim().is_empty()).collect()
+    }
 }
 
 /// What a reply gives: its files, whole, with its edits made; the paths
@@ -1024,24 +1035,15 @@ pub fn apply_edits(old: Option<&str>, edits: &[Edit]) -> Result<String, String> 
         if edit.search.trim().is_empty() {
             return Err(format!("{which} has an empty SEARCH, and the file is there"));
         }
-        // Split more than one way, the split made is the one with the
-        // most search text found in the file; if none is, why the first
-        // couldn't be made.
-        let first = replace_once(&text, edit);
-        let best = edit
-            .splits
-            .iter()
-            .filter(|(search, _)| !search.trim().is_empty())
-            .filter_map(|(search, replace)| {
-                let other = Edit { search: search.clone(), replace: replace.clone(), splits: Vec::new() };
-                replace_once(&text, &other).ok().map(|t| (search.len(), t))
-            })
-            .chain(first.clone().ok().map(|t| (edit.search.len(), t)))
-            .max_by_key(|(len, _)| *len);
-        // The first split made, it's among them: none found, it failed.
+        // Of the ways to read it, the one with the most search text found
+        // in the file is made; if none is, why it couldn't be as given.
+        let best = most_found(edit.readings().into_iter().filter_map(|(search, replace)| {
+            let one = Edit { search, replace, splits: Vec::new() };
+            replace_exactly(&text, &one).ok().map(|t| (one.search, t))
+        }));
         text = match best {
             Some((_, t)) => t,
-            None => return Err(format!("{which}: {}", first.unwrap_err())),
+            None => return Err(format!("{which}: {}", replace_exactly(&text, edit).unwrap_err())),
         };
     }
     Ok(text)
@@ -1072,21 +1074,10 @@ pub fn plainly(why: &str) -> String {
     if which.is_empty() || which == "the change" { what } else { format!("{which}: {what}") }
 }
 
-/// `text` with `edit`'s search text, found once, replaced.
-fn replace_once(text: &str, edit: &Edit) -> Result<String, String> {
-    let found = replace_exactly(text, edit);
-    // Not found as given, it may carry the line numbers `explore` shows:
-    // without them, both sides.
-    if found.is_err()
-        && let Some(search) = unnumbered(&edit.search)
-    {
-        let replace = unnumbered(&edit.replace).unwrap_or_else(|| edit.replace.clone());
-        let plain = Edit { search, replace, splits: Vec::new() };
-        if let Ok(done) = replace_exactly(text, &plain) {
-            return Ok(done);
-        }
-    }
-    found
+/// Of `found`, each a reading's search and what came of it, the one with
+/// the longest search: the first of those as long.
+fn most_found<T>(found: impl Iterator<Item = (String, T)>) -> Option<(String, T)> {
+    found.min_by_key(|(search, _)| std::cmp::Reverse(search.len()))
 }
 
 fn replace_exactly(text: &str, edit: &Edit) -> Result<String, String> {
@@ -1208,13 +1199,9 @@ struct Change {
 /// whole. None when it isn't found.
 fn edit_changes(text: &str, lines: &[&str], edit: &Edit) -> Option<Vec<Change>> {
     // Of the ways to read it, the one with the most search text found.
-    let numbered = unnumbered(&edit.search).map(|search| (search, unnumbered(&edit.replace).unwrap_or_else(|| edit.replace.clone())));
-    let (search, replace, found) = std::iter::once((edit.search.clone(), edit.replace.clone()))
-        .chain(edit.splits.iter().cloned())
-        .chain(numbered)
-        .filter(|(search, _)| !search.trim().is_empty())
-        .filter_map(|(search, replace)| find(text, &search).ok().map(|found| (search, replace, found)))
-        .max_by_key(|(search, ..)| search.len())?;
+    let (search, (replace, found)) = most_found(
+        edit.readings().into_iter().filter_map(|(search, replace)| find(text, &search).ok().map(|found| (search, (replace, found)))),
+    )?;
     let offset = |line: usize| lines[..line].iter().map(|l| l.len()).sum::<usize>();
     let (from, to) = match found {
         Found::Lines(from, to) => (from, to),
@@ -2782,6 +2769,12 @@ mod tests {
         let found = extract_with(numbered, true, |_| Some(file.into()));
         assert!(found.failed.is_empty(), "{:?}", found.failed);
         assert_eq!(found.files[0].content, "let a = 1;\nlet b = 20;\n\nlet c = 3;\n");
+        // Two numbered pairs in a block, made together, read the same way.
+        let two = "```edit app.js\n<<<<<<< SEARCH\n    1  let a = 1;\n=======\n    1  let a = 10;\n>>>>>>> REPLACE\n\
+                   <<<<<<< SEARCH\n    4  let c = 3;\n=======\n    4  let c = 30;\n>>>>>>> REPLACE\n```\n";
+        let found = extract_with(two, true, |_| Some(file.into()));
+        assert!(found.failed.is_empty(), "{:?}", found.failed);
+        assert_eq!(found.files[0].content, "let a = 10;\nlet b = 2;\n\nlet c = 30;\n");
         // The example the agent is shown applies.
         let example = EDIT_EXAMPLE.split_once("\n\n").unwrap().1;
         let app = "const speed = 3;\n\nfunction tick(x) {\n  return x + speed;\n}\n";

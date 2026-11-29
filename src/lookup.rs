@@ -35,6 +35,14 @@ pub fn unnumbered(text: &str) -> Option<String> {
     numbered.then(|| out.join("\n") + ends)
 }
 
+/// An edit's `search` and `replace` without the line numbers `explore`
+/// shows, when its search has them; its replace loses them too when every
+/// line of it that isn't blank has one.
+pub fn unnumbered_pair(search: &str, replace: &str) -> Option<(String, String)> {
+    let search = unnumbered(search)?;
+    Some((search, unnumbered(replace).unwrap_or_else(|| replace.to_string())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
