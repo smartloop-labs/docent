@@ -31,7 +31,7 @@ enum Style {
 /// How a text's lines were numbered: the style, and for `Grep` the path
 /// ahead of each line, if any.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Numbering {
+struct Numbering {
     style: Style,
     path: String,
 }
@@ -109,14 +109,15 @@ fn grep_path(text: &str) -> Option<&str> {
 /// `text` with the numbers a file's lines were shown with taken off, in
 /// `explore`'s style, `cat -n`'s, or `rg -n`'s and `grep -n`'s, with how
 /// they were numbered; none when they weren't, every line in one style.
-pub fn numbering(text: &str) -> Option<(String, Numbering)> {
+fn numbering(text: &str) -> Option<(String, Numbering)> {
     let styles = [Style::Spaced, Style::Tab, Style::Grep].map(|style| Numbering { style, path: String::new() });
     let piped = grep_path(text).map(|path| Numbering { style: Style::Grep, path: path.to_string() });
     styles.into_iter().chain(piped).find_map(|how| how.strip(text).map(|plain| (plain, how)))
 }
 
 /// `text` without the numbers its lines were shown with: see `numbering`.
-pub fn unnumbered(text: &str) -> Option<String> {
+#[cfg(test)]
+fn unnumbered(text: &str) -> Option<String> {
     numbering(text).map(|(plain, _)| plain)
 }
 
