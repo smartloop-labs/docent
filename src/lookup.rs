@@ -2,25 +2,29 @@
 //! those numbers taken back off the lines it copies from them into an
 //! edit.
 
-/// Line `number` of a file, `line`, as `explore` shows it.
+/// Line `number` of a file, `line`, as `explore` shows it: the number
+/// padded, then a colon, as `rg -n` marks a line, so the line's own
+/// indent starts plainly after it and a blank line has nothing to trim.
 pub fn numbered(number: usize, line: &str) -> String {
-    format!("{:>5}  {}\n", number, line)
+    format!("{:>5}:{}\n", number, line)
 }
 
 /// Said under lines shown numbered: the numbers aren't the file's.
-pub const NUMBERS_NOTE: &str = "The numbers at the start of each line are for reference, not part of the file: \
-                                leave them out of an edit's SEARCH and REPLACE lines.";
+pub const NUMBERS_NOTE: &str = "The number and colon at the start of each line are for reference, not part of \
+                                the file: leave them out of an edit's SEARCH and REPLACE lines.";
 
 /// How a line's number is set ahead of it, in the ways the agent sees a
 /// file's lines: from `explore`, or from commands it runs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Style {
-    /// `explore`'s own: padded, then two spaces (`   12  code`).
+    /// Padded, then two spaces (`   12  code`): what `explore` showed
+    /// before, and what models still write.
     Spaced,
     /// `cat -n`'s: padded, then a tab.
     Tab,
     /// `rg -n` and `grep -n`: `12:code` for a match, `12-code` for the
-    /// lines around it, piped with the path ahead (`src/a.rs:12:code`).
+    /// lines around it, piped with the path ahead (`src/a.rs:12:code`);
+    /// padded, `explore`'s own.
     Grep,
 }
 
@@ -130,8 +134,9 @@ mod tests {
 
     #[test]
     fn a_line_is_shown_with_its_number() {
-        assert_eq!(numbered(1, "fn main() {}"), "    1  fn main() {}\n");
-        assert_eq!(numbered(12345, ""), "12345  \n");
+        assert_eq!(numbered(1, "fn main() {}"), "    1:fn main() {}\n");
+        assert_eq!(numbered(4, "  return x;"), "    4:  return x;\n");
+        assert_eq!(numbered(12345, ""), "12345:\n");
     }
 
     /// The sample file the formats below number.
@@ -141,7 +146,8 @@ mod tests {
     fn explores_numbers_come_off_its_own_lines() {
         let shown: String = APP.lines().enumerate().map(|(i, l)| numbered(i + 1, l)).collect();
         assert_eq!(unnumbered(&shown).as_deref(), Some(APP));
-        // Its blank line's spaces trimmed, as models do, it's the number alone.
+        // Its old style, a blank line's spaces trimmed, as models do: the
+        // number alone.
         let trimmed = "    1  const speed = 3;\n    2\n    3  function tick(x) {\n";
         assert_eq!(unnumbered(trimmed).as_deref(), Some("const speed = 3;\n\nfunction tick(x) {\n"));
     }

@@ -2572,7 +2572,7 @@ mod tests {
 
         let read = explore_files(dir.path(), &paths(&["src/main.rs"]), DEFAULT_BUDGET);
         assert_eq!(read.whole, ["src/main.rs"]);
-        assert!(read.text.contains("`src/main.rs` (1 lines, whole)\n```rs\n    1  fn main() {}\n```"), "{}", read.text);
+        assert!(read.text.contains("`src/main.rs` (1 lines, whole)\n```rs\n    1:fn main() {}\n```"), "{}", read.text);
 
         // A big file in part, said so, and how to read on.
         let read = explore_files(dir.path(), &paths(&["src/ui.rs"]), DEFAULT_BUDGET);
@@ -2583,7 +2583,7 @@ mod tests {
 
         // By its lines.
         let read = explore_files(dir.path(), &paths(&["src/ui.rs:2000-2002"]), DEFAULT_BUDGET);
-        assert!(read.text.contains(" 2000  let value_2000 = 2000;\n 2001  let value_2001 = 2001;\n 2002  let value_2002 = 2002;\n"), "{}", read.text);
+        assert!(read.text.contains(" 2000:let value_2000 = 2000;\n 2001:let value_2001 = 2001;\n 2002:let value_2002 = 2002;\n"), "{}", read.text);
         assert!(!read.text.contains("value_1999") && !read.text.contains("value_2003"), "{}", read.text);
 
         // An absolute path inside the folder is read, as models give one.
@@ -2768,7 +2768,9 @@ mod tests {
         let edit = |search: &str, replace: &str| format!("```edit app.js\n<<<<<<< SEARCH\n{search}\n=======\n{replace}\n>>>>>>> REPLACE\n```\n");
         let want = "const speed = 5;\n\nfunction tick(x) {\n  return x + speed;\n}\n";
         for reply in [
-            // explore's, its blank line's spaces trimmed.
+            // explore's.
+            edit("    1:const speed = 3;\n    2:\n    3:function tick(x) {", "    1:const speed = 5;\n    2:\n    3:function tick(x) {"),
+            // explore's old style, its blank line's spaces trimmed.
             edit("    1  const speed = 3;\n    2\n    3  function tick(x) {", "    1  const speed = 5;\n    2\n    3  function tick(x) {"),
             // cat -n's.
             edit("     1\tconst speed = 3;\n     2\t\n     3\tfunction tick(x) {", "const speed = 5;\n\nfunction tick(x) {"),
