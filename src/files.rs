@@ -2763,6 +2763,29 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_copied_with_a_commands_line_numbers_applies() {
+        let file = "const speed = 3;\n\nfunction tick(x) {\n  return x + speed;\n}\n";
+        let edit = |search: &str, replace: &str| format!("```edit app.js\n<<<<<<< SEARCH\n{search}\n=======\n{replace}\n>>>>>>> REPLACE\n```\n");
+        let want = "const speed = 5;\n\nfunction tick(x) {\n  return x + speed;\n}\n";
+        for reply in [
+            // explore's, its blank line's spaces trimmed.
+            edit("    1  const speed = 3;\n    2\n    3  function tick(x) {", "    1  const speed = 5;\n    2\n    3  function tick(x) {"),
+            // cat -n's.
+            edit("     1\tconst speed = 3;\n     2\t\n     3\tfunction tick(x) {", "const speed = 5;\n\nfunction tick(x) {"),
+            // rg's, piped and with headings.
+            edit("app.js:1:const speed = 3;\napp.js-2-\napp.js-3-function tick(x) {", "app.js:1:const speed = 5;\napp.js-2-\napp.js-3-function tick(x) {"),
+            edit("1:const speed = 3;\n2-", "1:const speed = 5;\n2-"),
+        ] {
+            let found = extract_with(&reply, true, |_| Some(file.into()));
+            assert!(found.failed.is_empty(), "{reply}: {:?}", found.failed);
+            assert_eq!(found.files[0].content, want, "{reply}");
+        }
+        // A line of the file that only looks numbered is found as it is.
+        let found = extract_with(&edit("12:30 lunch", "13:00 lunch"), true, |_| Some("9:00 standup\n12:30 lunch\n".into()));
+        assert_eq!(found.files[0].content, "9:00 standup\n13:00 lunch\n");
+    }
+
+    #[test]
     fn an_edit_with_explores_line_numbers_still_applies() {
         let file = "let a = 1;\nlet b = 2;\n\nlet c = 3;\n";
         let numbered = "```edit app.js\n<<<<<<< SEARCH\n    2  let b = 2;\n\n    4  let c = 3;\n=======\n    2  let b = 20;\n\n    4  let c = 3;\n>>>>>>> REPLACE\n```\n";
