@@ -6,7 +6,9 @@
 //! aren't pushed: the agent reads the code itself with `explore`.
 //!
 //! The project root is the nearest folder up from the working directory that
-//! holds a `.docent/`, or the working directory when none does. Each machine
+//! holds a `.docent/` or is the top of a git repository, or the working
+//! directory when none does. The search stays on the working directory's
+//! filesystem and below `DOCENT_CEILING_DIRECTORIES`. Each machine
 //! also records the folder every project is linked to, in
 //! `~/.smartloop/docent-folders.json`, so a project keeps its own folder
 //! whichever one the chat was opened in. A project has one folder: linking
@@ -403,15 +405,51 @@ pub fn refusal(root: &Path) -> Option<String> {
     holds_home.then(|| format!("{} holds your whole home folder; open docent in a project folder", root.display()))
 }
 
+/// Folders the search for a root never goes up into, as git's
+/// `GIT_CEILING_DIRECTORIES`: a list split as `PATH` is.
+pub const CEILINGS: &str = "DOCENT_CEILING_DIRECTORIES";
+
 /// The folder `start` is part of: the nearest one holding a `.docent/`, as
-/// git finds its repository, else `start` itself. The home folder and those
-/// above it are never taken.
+/// git finds its repository, else `start` itself. A repository is a project
+/// of its own: the search ends at its top, so a `.docent/` in a folder
+/// above, one that holds many repositories, doesn't take it. The home folder
+/// and those above it are never taken, nor is a folder on another
+/// filesystem than `start`'s or one named in `DOCENT_CEILING_DIRECTORIES`.
 pub fn root(start: &Path) -> PathBuf {
+    let ceilings: Vec<PathBuf> = std::env::var_os(CEILINGS).map(|list| std::env::split_paths(&list).collect()).unwrap_or_default();
+    root_below(start, &ceilings)
+}
+
+/// `root`, with the search kept below each of `ceilings`. `start` itself is
+/// always looked at, as git looks at the working directory.
+fn root_below(start: &Path, ceilings: &[PathBuf]) -> PathBuf {
+    let real = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let ceilings: Vec<PathBuf> = ceilings.iter().filter(|c| !c.as_os_str().is_empty()).map(|c| real(c.as_path())).collect();
+    let device = device(start);
     start
         .ancestors()
-        .take_while(|dir| refusal(dir).is_none())
-        .find(|dir| dir.join(DIR).is_dir())
+        .enumerate()
+        .take_while(|(above, dir)| {
+            refusal(dir).is_none() && (*above == 0 || (self::device(dir) == device && !ceilings.contains(&real(dir))))
+        })
+        .map(|(_, dir)| dir)
+        .find(|dir| dir.join(DIR).is_dir() || dir.join(".git").exists())
         .map_or_else(|| start.to_path_buf(), Path::to_path_buf)
+}
+
+/// The filesystem `path` is on, where that can be told: going up, a change
+/// is a mount point crossed.
+fn device(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).ok().map(|m| m.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// The Smartloop project `root` is linked to.
@@ -604,6 +642,40 @@ mod tests {
         assert_eq!(root(dir.path()), dir.path());
         fs::create_dir(nested.join(DIR)).unwrap();
         assert_eq!(root(&nested), nested);
+    }
+
+    #[test]
+    fn the_search_stays_below_a_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mid, nested) = (dir.path().join("a"), dir.path().join("a/b"));
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir(dir.path().join(DIR)).unwrap();
+        assert_eq!(root_below(&nested, &[]), dir.path());
+        // The ceiling itself isn't gone up into, nor anything above it.
+        assert_eq!(root_below(&nested, &[dir.path().to_path_buf()]), nested);
+        assert_eq!(root_below(&nested, std::slice::from_ref(&mid)), nested);
+        // Started in the ceiling, it's still looked at.
+        assert_eq!(root_below(dir.path(), &[dir.path().to_path_buf()]), dir.path());
+        // One elsewhere, or an empty entry, changes nothing.
+        assert_eq!(root_below(&nested, &[nested.clone(), PathBuf::new()]), dir.path());
+        fs::create_dir(mid.join(DIR)).unwrap();
+        assert_eq!(root_below(&nested, &[dir.path().to_path_buf()]), mid);
+    }
+
+    #[test]
+    fn a_repository_below_a_linked_folder_is_its_own_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("x");
+        let inside = repo.join("src");
+        fs::create_dir_all(&inside).unwrap();
+        fs::create_dir(dir.path().join(DIR)).unwrap();
+        assert_eq!(root(&inside), dir.path());
+        fs::create_dir(repo.join(".git")).unwrap();
+        assert_eq!(root(&inside), repo);
+        assert_eq!(root(&repo), repo);
+        // Its own `.docent/`, nearer, still wins.
+        fs::create_dir(inside.join(DIR)).unwrap();
+        assert_eq!(root(&inside), inside);
     }
 
     #[test]
