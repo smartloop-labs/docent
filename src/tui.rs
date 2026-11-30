@@ -1295,6 +1295,8 @@ struct Tooling {
     failed: Option<String>,
     /// Why the next round isn't sent, once it's known it won't be.
     stop: Option<String>,
+    /// Asked once already to answer, after a reply with nothing in it.
+    nudged: bool,
 }
 
 /// One tool call of a reply, as it runs.
@@ -1510,6 +1512,24 @@ const DIAGNOSTICS_SHOWN: usize = 30;
 /// Times the agent's asked again for edits that didn't apply, before it's
 /// left to the user.
 const EDIT_ROUNDS: u32 = 2;
+
+/// Added to the last tool result when the agent answered its results with
+/// nothing at all.
+const ANSWER_AFTER_TOOLS: &str = "(Your last reply was empty, so nothing was done. You have what you read above: now \
+answer the request. If it asks for changes, give them in your reply as edit blocks, or new files whole, as the \
+instructions describe; call a tool only if you still need something. Otherwise answer it in words.)";
+
+/// `rounds` with `reminder` after the last tool result's content: the agent
+/// keeps only the rounds after the last user message, so a reminder sent as
+/// one would drop what the tools returned.
+fn with_reminder(rounds: &[serde_json::Value], reminder: &str) -> Vec<serde_json::Value> {
+    let mut rounds = rounds.to_vec();
+    if let Some(last) = rounds.iter_mut().rev().find(|m| m["role"] == "tool") {
+        let result = last["content"].as_str().unwrap_or_default();
+        last["content"] = format!("{result}\n\n{reminder}").into();
+    }
+    rounds
+}
 /// Characters of a file sent back with an edit that didn't apply.
 const EDIT_SHOWN: usize = 40_000;
 
@@ -2730,6 +2750,31 @@ impl App {
         self.send_turn("Write the files".to_string(), message, Vec::new(), true);
     }
 
+    /// The agent answered its tool results with nothing: asked once to go
+    /// on, the reminder riding on the last result, as the agent drops the
+    /// rounds after a user message; nothing again, it's said so.
+    fn answer_after_tools(&mut self) {
+        let Some(mut tooling) = self.tooling.take() else { return };
+        let Some((project, _)) = self.project.clone() else { return };
+        if tooling.nudged {
+            self.entries.push(Entry::Warning(
+                "The agent read the project but gave no answer again; try asking another way, or another model with /models"
+                    .to_string(),
+            ));
+            return;
+        }
+        tooling.nudged = true;
+        self.entries.push(Entry::Notice("The agent read the project but answered nothing; asking it to go on".to_string()));
+        let mut nudge = ANSWER_AFTER_TOOLS.to_string();
+        if tooling.sent.files_dir.is_some() {
+            nudge = format!("{nudge}\n\n{}", files::EDIT_EXAMPLE);
+        }
+        let rounds = with_reminder(&tooling.rounds, &nudge);
+        let sent = tooling.sent.clone();
+        self.tooling = Some(tooling);
+        self.start_turn(project, sent, Vec::new(), rounds);
+    }
+
     /// Ask the agent again for the edits that `failed` in `root`, with
     /// each file as it is now.
     fn resend_edits(&mut self, root: &std::path::Path, failed: &[(String, String)]) {
@@ -3086,6 +3131,10 @@ impl App {
                     // A turn can add a skill ("save this as a skill"); read the
                 // list again so `/` hints it without reopening the project.
                 self.load_skills();
+                // A reply to tool results with nothing in it: no text, no
+                // calls. The server ends such a turn with a bare `stop`, so
+                // it would just finish, the request left undone.
+                let mut said_nothing = false;
                     if let Some(Entry::Reply(reply)) = self.entries.get_mut(turn.entry) {
                     match result {
                         Ok(stats) => {
@@ -3094,7 +3143,12 @@ impl App {
                             if let Some(task) = &mut self.task {
                                 task.reply(&prose_of(&reply.text));
                             }
-                            if let Some(root) = turn.files_dir {
+                            said_nothing = turn.calls.is_empty()
+                                && reply.text.trim().is_empty()
+                                && self.tooling.as_ref().is_some_and(|t| !t.rounds.is_empty());
+                            if said_nothing {
+                                // Asked again below, once the reply's let go.
+                            } else if let Some(root) = turn.files_dir {
                                 if reply.root.is_none() {
                                     reply.root = Some(root.clone());
                                 }
@@ -3165,6 +3219,9 @@ impl App {
                             self.task = None;
                         }
                     }
+                }
+                if said_nothing {
+                    self.answer_after_tools();
                 }
                 self.load_usage();
             }
@@ -8269,6 +8326,37 @@ mod tests {
         assert_eq!(tooling.sent.whole, ["src/main.rs"]);
         assert_eq!(app.turn.as_ref().unwrap().whole, ["src/main.rs"]);
 
+        // Answered with nothing at all: asked once to go on, the reminder
+        // on the last result, the files it read still sent.
+        app.turn.take().unwrap().task.abort();
+        reply(&mut app, Vec::new());
+        assert!(app.turn.is_some(), "asked again");
+        assert!(app.entries.iter().any(|e| matches!(e, Entry::Notice(n) if n.contains("answered nothing"))));
+        let tooling = app.tooling.as_ref().unwrap();
+        assert!(tooling.nudged);
+        assert!(!last_round(&app)["content"].as_str().unwrap().contains("Your last reply was empty"), "kept as read");
+
+        // Nothing again: said so, and the turn ends there.
+        app.turn.take().unwrap().task.abort();
+        reply(&mut app, Vec::new());
+        assert!(app.turn.is_none());
+        assert!(app.tooling.is_none());
+        assert!(app.entries.iter().any(|e| matches!(e, Entry::Warning(w) if w.contains("no answer again"))));
+    }
+
+    #[test]
+    fn the_reminder_to_answer_rides_on_the_last_tool_result() {
+        let rounds = vec![
+            serde_json::json!({"role": "assistant", "content": null, "tool_calls": []}),
+            serde_json::json!({"role": "tool", "tool_call_id": "call_1", "content": "overview"}),
+            serde_json::json!({"role": "assistant", "content": null, "tool_calls": []}),
+            serde_json::json!({"role": "tool", "tool_call_id": "call_2", "content": "fn main() {}"}),
+        ];
+        let sent = with_reminder(&rounds, "Now answer.");
+        assert_eq!(sent.len(), 4, "no user message: the agent would drop the rounds before it");
+        assert_eq!(sent[1]["content"], "overview");
+        assert_eq!(sent[3]["content"], "fn main() {}\n\nNow answer.");
+        assert_eq!(rounds[3]["content"], "fn main() {}");
     }
 
     #[test]
