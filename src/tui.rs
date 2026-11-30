@@ -1201,6 +1201,14 @@ enum Overlay {
     Jobs { selected: usize },
 }
 
+/// A folder never linked that holds files but is no project by any sign,
+/// with the projects there are: made one only when the user says so.
+struct Adopt {
+    root: std::path::PathBuf,
+    folder: String,
+    projects: Vec<serde_json::Value>,
+}
+
 enum Phase {
     /// First-run setup is running (or failed); chat opens when it's done.
     Setup,
@@ -1635,6 +1643,9 @@ struct App {
     ask: Option<(std::path::PathBuf, Vec<String>)>,
     /// Allowed for the session: a reply's commands run without asking.
     always_run: bool,
+    /// The folder the chat opened in, asked about before it's made a
+    /// project: Enter makes it one, Esc chats in the home project instead.
+    adopt: Option<Adopt>,
     /// The last turn's tool calling, when it works in a folder of the
     /// user's.
     tooling: Option<Tooling>,
@@ -1753,6 +1764,7 @@ impl App {
             model_labels: std::collections::HashMap::new(),
             commands: None,
             ask: None,
+            adopt: None,
             always_run: false,
             tooling: None,
             task: None,
@@ -3278,6 +3290,14 @@ impl App {
             && let Some(folder) = root.file_name().map(|name| name.to_string_lossy().into_owned())
         {
             self.phase = Phase::Ready;
+            // One holding files that's no project by any sign, as a folder
+            // of repositories, is asked about first: a project made of it
+            // would take every folder under it.
+            if files::is_loose_folder(&root) {
+                self.adopt = Some(Adopt { root, folder, projects });
+                self.scroll_back = 0;
+                return;
+            }
             return self.adopt_folder(root, folder, &projects);
         }
         let chosen = match self.wanted_project.as_ref().or(linked.as_ref()) {
@@ -3291,6 +3311,12 @@ impl App {
             None => home_project(&projects).map(|p| (field(p, "id"), field(p, "name"))),
         };
         self.phase = Phase::Ready;
+        self.open_project(chosen);
+    }
+
+    /// Chat in `chosen`, the project found for the folder the chat opened
+    /// in.
+    fn open_project(&mut self, chosen: Option<(String, String)>) {
         match chosen {
             Some(project) => {
                 self.project = Some(project);
@@ -3308,6 +3334,27 @@ impl App {
             }
             None => self.entries.push(Entry::Error("No projects found; create one with /project new <name>".to_string())),
         }
+    }
+
+    /// The folder asked about, answered: `make` gives it a project of its
+    /// own, else it's left as it is and the chat goes on in the home
+    /// project, as it does at home.
+    fn answer_adopt(&mut self, make: bool) {
+        let Some(Adopt { root, folder, projects }) = self.adopt.take() else { return };
+        if make {
+            return self.adopt_folder(root, folder, &projects);
+        }
+        let field = |p: &serde_json::Value, k: &str| p[k].as_str().unwrap_or_default().to_string();
+        let chosen = home_project(&projects).map(|p| (field(p, "id"), field(p, "name")));
+        if let Some((_, name)) = &chosen {
+            self.entries.push(Entry::Notice(format!("{} isn't made a project: chatting in {}", root.display(), name)));
+        }
+        self.open_project(chosen);
+    }
+
+    /// A folder is asked about, and the prompt answers.
+    fn adopting(&self) -> bool {
+        self.adopt.is_some() && !self.secret()
     }
 
     /// Give `root`, a folder never linked, a project of its own: one named
@@ -4080,6 +4127,9 @@ impl App {
                 self.attachments = last.attachments;
                 self.history_at = None;
             }
+            // The folder asked about: make it a project, or leave it be.
+            KeyCode::Enter if self.adopting() && self.input.is_empty() && key.modifiers.is_empty() => self.answer_adopt(true),
+            KeyCode::Esc if self.adopting() && self.input.is_empty() => self.answer_adopt(false),
             // The reply's commands, asked about: run, run from now on, or skip.
             KeyCode::Enter if asked && key.modifiers.is_empty() => self.answer_ask(true, false),
             KeyCode::Tab if asked => self.answer_ask(true, true),
@@ -5183,7 +5233,8 @@ impl App {
         let shell = !self.secret() && self.input.starts_with('!');
         // A reply's commands asked about: the prompt is the question, in the
         // card's yellow, until something else is typed.
-        let asked = self.asking() && self.input.is_empty();
+        let adopting = self.adopting() && self.input.is_empty();
+        let asked = adopting || (self.asking() && self.input.is_empty());
         let rules = if shell {
             Style::new().fg(pink())
         } else if asked {
@@ -5224,7 +5275,7 @@ impl App {
             Line::from(vec![prompt, Span::styled(ask.prompt.clone(), dim())])
         } else if self.token_entry && input.is_empty() {
             Line::from(vec![prompt, Span::styled("paste your Smartloop token", dim())])
-        } else if input.is_empty() && !ready && !shell {
+        } else if input.is_empty() && !ready && !shell && !adopting {
             // A shell command runs with no agent, so `!` isn't held up.
             Line::from(vec![prompt, Span::styled("waiting for setup…", dim())])
         } else {
@@ -5247,7 +5298,9 @@ impl App {
                 let text: String = chars[start..end].iter().collect();
                 let mut spans = vec![mark, Span::raw(text)];
                 // Until something's typed, say what the prompt takes.
-                if asked {
+                if let Some(adopt) = self.adopt.as_ref().filter(|_| adopting) {
+                    spans.push(Span::styled(adopt_question(&adopt.root, room), Style::new().bold()));
+                } else if asked {
                     let (root, commands) = self.ask.as_ref().expect("asked");
                     spans.push(Span::styled(run_question(root, commands, room), Style::new().bold()));
                 } else if input.is_empty() && shell {
@@ -5403,6 +5456,8 @@ impl App {
         } else if self.input.starts_with('!') {
             // Shell mode, said as Claude Code says it, in the rules' color.
             hints.push(Span::styled("! for shell mode", Style::new().fg(pink())));
+        } else if self.adopting() && self.input.is_empty() {
+            hints.extend(key_hints(&[("enter", "make it a project"), ("esc", "just chat")]));
         } else if self.asking() && self.input.is_empty() {
             hints.extend(key_hints(&[("enter", "run"), ("tab", "always this session"), ("esc", "skip")]));
         } else if self.input.trim() == "/project import" {
@@ -6702,6 +6757,12 @@ fn command_count(commands: &[String]) -> usize {
 
 /// `Run this command?` or `Run these 3 commands?`, naming the folder when
 /// it isn't the one docent was started in, shortened to fit `room`.
+/// What the prompt asks of a folder that's no project by any sign.
+fn adopt_question(root: &std::path::Path, room: usize) -> String {
+    let what = "Make  a docent project?";
+    format!("Make {} a docent project?", fit_path(&shown_folder(root), room.saturating_sub(what.len())))
+}
+
 fn run_question(root: &std::path::Path, commands: &[String], room: usize) -> String {
     let what = match command_count(commands) {
         1 => "Run this command".to_string(),
@@ -7480,6 +7541,35 @@ mod tests {
     fn report() -> Report {
         let (tx, _) = unbounded_channel();
         Report { id: 1, tx, stopped: Arc::new(AtomicBool::new(false)) }
+    }
+
+    /// A folder of files that's no project is asked about: Enter makes it
+    /// one, Esc leaves it and chats in the home project.
+    #[test]
+    fn a_loose_folder_is_asked_about_before_it_is_made_a_project() {
+        let projects = vec![
+            serde_json::json!({"id": "g", "name": "general_chat", "system": true}),
+            serde_json::json!({"id": "p", "name": "other"}),
+        ];
+        let asked = |app: &mut App| {
+            app.phase = Phase::Ready;
+            app.adopt = Some(Adopt { root: "/work/source".into(), folder: "source".into(), projects: projects.clone() });
+        };
+        let mut app = app();
+        asked(&mut app);
+        let text = screen(&app, 80, 24);
+        assert!(text.contains("? Make /work/source a docent project?"), "{}", text);
+        assert!(text.contains("[enter] make it a project  [esc] just chat"), "{}", text);
+        app.key(KeyEvent::from(KeyCode::Esc));
+        assert!(app.adopt.is_none());
+        assert_eq!(app.project.as_ref().map(|p| p.1.as_str()), Some("general_chat"));
+        assert!(app.entries.iter().any(|e| matches!(e, Entry::Notice(n) if n == "/work/source isn't made a project: chatting in general_chat")));
+
+        let mut app = self::app();
+        asked(&mut app);
+        app.key(KeyEvent::from(KeyCode::Enter));
+        assert!(app.adopt.is_none());
+        assert!(matches!(app.entries.last(), Some(Entry::Notice(n)) if n == "Creating project source for /work/source"));
     }
 
     #[test]
