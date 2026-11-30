@@ -373,24 +373,6 @@ impl StepList {
     }
 }
 
-/// `██████▋░░░░   49%  377 MB/769 MB`, or the bytes so far when the size
-/// isn't known.
-fn bar_spans(done: u64, total: u64, width: usize) -> Vec<Span<'static>> {
-    if total == 0 {
-        return vec![Span::styled(format_size(done), dim())];
-    }
-    let fraction = (done as f64 / total as f64).clamp(0.0, 1.0);
-    vec![
-        Span::styled(progress::bar(fraction, width), Style::new().fg(pink())),
-        Span::raw(format!(
-            "  {:>3}%  {}/{}",
-            (fraction * 100.0) as u64,
-            format_size(done),
-            format_size(total)
-        )),
-    ]
-}
-
 /// A project as `/project` lists it.
 #[derive(Clone, Debug, PartialEq)]
 struct Project {
@@ -3067,8 +3049,19 @@ impl App {
         match event {
             AppEvent::Setup(StepEvent::Warn(text)) => self.entries.push(Entry::Warning(text)),
             AppEvent::Setup(event) => {
+                // A step that finishes stays in the conversation as a notice,
+                // like any other, e.g. `■ Embeddings  417 MB`.
+                let finished = match event {
+                    StepEvent::Done(i) => self.setup.steps.get(i).is_some_and(|s| s.state != State::Done).then_some(i),
+                    _ => None,
+                };
                 self.setup.apply(event);
-                // The step it's at shows in the conversation, from the first.
+                if let Some(i) = finished {
+                    let text = step_notice(&self.setup.steps[i]);
+                    self.entries.retain(|e| !matches!(e, Entry::Setup));
+                    self.entries.push(Entry::Notice(text));
+                }
+                // The step it's at shows below the finished ones, from the first.
                 if !self.setup.steps.is_empty() && !self.entries.iter().any(|e| matches!(e, Entry::Setup)) {
                     self.entries.push(Entry::Setup);
                 }
@@ -5185,7 +5178,7 @@ impl App {
                 }
             }
             Entry::Finished(took, tokens) => lines.push(Line::styled(finished_line(*took, *tokens), dim())),
-            Entry::Setup => lines.push(setup_line(&self.setup, self.spinner(), width)),
+            Entry::Setup => lines.push(setup_line(&self.setup)),
         }
     }
 
@@ -6814,14 +6807,44 @@ fn command_count(commands: &[String]) -> usize {
     n
 }
 
-/// The setup on one line: the step it's at, with its bar or what it's
-/// doing and for how long; the one to come next between two; the one that
-/// failed.
+/// What a finished setup step did, said as a sentence: `Downloaded
+/// decision model sl-mini (769 MB)`, `Started the agent`. The port an
+/// agent took is left out: nothing to do with it.
+fn step_notice(step: &StepRow) -> String {
+    let detail = step.detail.as_str();
+    let lower = |label: &str| {
+        let mut chars = label.chars();
+        chars.next().map_or(String::new(), |c| c.to_lowercase().chain(chars).collect())
+    };
+    if let Some(size) = step.downloaded {
+        return format!("Downloaded {} ({})", lower(&step.label), format_size(size));
+    }
+    match step.label.as_str() {
+        "Start agent" => "Started the agent".to_string(),
+        "Wait for agent" => "The agent is up".to_string(),
+        "Load model" if detail.is_empty() => "Loaded the model".to_string(),
+        "Load model" => format!("Loaded model {}", detail),
+        "Default project" => "Default project is ready".to_string(),
+        "Skills and connections" => "Skills and connections are set up".to_string(),
+        label if label.starts_with("Stop agent") && detail.is_empty() => "Stopped the old agent".to_string(),
+        label if label.starts_with("Stop agent") => format!("Stopped the old agent ({})", detail),
+        label => match detail {
+            "" | "ready" => format!("{} ready", label),
+            "downloaded" => format!("{} already downloaded", label),
+            "on first index" => format!("{} download on first index", label),
+            _ => format!("{} ({})", label, detail),
+        },
+    }
+}
+
+/// The setup step it's at, on one line like a notice: what it's doing
+/// or how far its download is, and for how long; the one to come next
+/// between two; the one that failed.
 ///
 /// ```text
-/// ⠋ Decision model  ██████▋░░░░░░░░░░░░░   33%  377 MB/1.1 GB (12s)
+/// ■ Decision model sl-mini  33%  377 MB/1.1 GB (12s)
 /// ```
-fn setup_line(setup: &StepList, spinner: &str, width: u16) -> Line<'static> {
+fn setup_line(setup: &StepList) -> Line<'static> {
     let at = |state: State| setup.steps.iter().find(|s| s.state == state);
     let Some(step) = at(State::Failed).or_else(|| at(State::Active)).or_else(|| at(State::Pending)).or_else(|| setup.steps.last()) else {
         return Line::default();
@@ -6829,18 +6852,14 @@ fn setup_line(setup: &StepList, spinner: &str, width: u16) -> Line<'static> {
     if step.state == State::Failed {
         return Line::from(vec![Span::styled("✗ ", Style::new().fg(Color::Red)), Span::raw(step.label.clone())]);
     }
-    let mut spans = vec![Span::styled(format!("{} ", spinner), Style::new().fg(pink())), Span::raw(step.label.clone())];
+    let mut spans = vec![Span::styled("■ ", Style::new().fg(pink())), Span::raw(step.label.clone())];
     if step.state == State::Active {
-        // The bar only where the line has room for it, so it doesn't wrap.
-        let room = (width as usize) >= unicode_width::UnicodeWidthStr::width(step.label.as_str()) + 52;
         match step.bytes {
-            Some((done, total)) if !room && total > 0 => {
-                spans.push(Span::raw(format!("  {}%  {}/{}", done * 100 / total, format_size(done), format_size(total))))
-            }
-            Some((done, total)) => {
-                spans.push(Span::raw("  "));
-                spans.extend(bar_spans(done, total, 20));
-            }
+            Some((done, total)) if total > 0 => spans.push(Span::styled(
+                format!("  {}%  {}/{}", done.min(total) * 100 / total, format_size(done), format_size(total)),
+                dim(),
+            )),
+            Some((done, _)) => spans.push(Span::styled(format!("  {}", format_size(done)), dim())),
             None if step.detail.is_empty() => {}
             None => spans.push(Span::styled(format!("  {}", step.detail), dim())),
         }
@@ -10897,7 +10916,24 @@ mod tests {
     }
 
     #[test]
-    fn setup_says_the_step_it_is_at_on_one_line_of_the_conversation() {
+    fn finished_setup_steps_read_as_sentences_without_the_port() {
+        let row = |label: &str, detail: &str, downloaded: Option<u64>| StepRow {
+            label: label.into(), state: State::Done, detail: detail.into(), bytes: None, downloaded, started: None,
+        };
+        assert_eq!(step_notice(&row("Start agent", "port 38049", None)), "Started the agent");
+        assert_eq!(step_notice(&row("Wait for agent", "port 38049", None)), "The agent is up");
+        assert_eq!(step_notice(&row("Embeddings", "417 MB", Some(417 << 20))), "Downloaded embeddings (417 MB)");
+        assert_eq!(step_notice(&row("Embeddings", "downloaded", None)), "Embeddings already downloaded");
+        assert_eq!(step_notice(&row("Decision model sl-mini", "ready", None)), "Decision model sl-mini ready");
+        assert_eq!(step_notice(&row("Default project", "", None)), "Default project is ready");
+        assert_eq!(step_notice(&row("Load model", "sl-mini", None)), "Loaded model sl-mini");
+        assert_eq!(step_notice(&row("Load model", "", None)), "Loaded the model");
+        assert_eq!(step_notice(&row("Skills and connections", "", None)), "Skills and connections are set up");
+        assert_eq!(step_notice(&row("Stop agent (pid 42)", "upgrading to 1.0.90", None)), "Stopped the old agent (upgrading to 1.0.90)");
+    }
+
+    #[test]
+    fn setup_steps_show_in_the_conversation_like_notices() {
         let mut app = app();
         // Before any step, the status line says the agent's being reached.
         assert!(screen(&app, 80, 30).contains("Connecting to the agent… ("));
@@ -10905,32 +10941,36 @@ mod tests {
             StepEvent::Add("Embeddings".into()),
             StepEvent::Add("Decision model".into()),
             StepEvent::Add("Load model".into()),
-            StepEvent::Progress(0, 1 << 30, 1 << 30),
+            StepEvent::Progress(0, 417 << 20, 417 << 20),
             StepEvent::Done(0),
         ] {
             app.apply(AppEvent::Setup(event));
         }
         assert_eq!(app.entries.iter().filter(|e| matches!(e, Entry::Setup)).count(), 1);
-        // Between two steps, the one to come.
+        // A finished step stays as a notice with its size; the next one
+        // shows below it, and the pending ones after it don't.
         let text = screen(&app, 100, 30);
-        assert!(text.contains("Decision model") && !text.contains("Embeddings") && !text.contains("Load model"), "{}", text);
+        assert!(text.contains("■ Downloaded embeddings (417 MB)") && text.contains("■ Decision model") && !text.contains("Load model"), "{}", text);
+        assert!(text.find("embeddings") < text.find("Decision model"), "{}", text);
+        app.apply(AppEvent::Setup(StepEvent::Name(1, "sl-mini".into())));
         app.apply(AppEvent::Setup(StepEvent::Progress(1, 377 << 20, 769 << 20)));
         let text = screen(&app, 100, 30);
         let row = text.lines().find(|l| l.contains("Decision model")).unwrap_or_else(|| panic!("{}", text));
-        assert!(row.contains("Decision model  ") && row.contains('█') && row.trim_end().ends_with("49%  377 MB/769 MB (0s)"), "{}", text);
-        // Only that step, and not on the status line too.
-        assert!(!text.contains("Embeddings") && !text.contains("Load model"), "{}", text);
+        // Just the numbers: no bar.
+        assert!(row.trim_end().ends_with("■ Decision model sl-mini  49%  377 MB/769 MB (0s)") && !row.contains('█'), "{}", text);
         assert!(!text.contains("Decision model…") && !text.contains("Connecting to the agent"), "{}", text);
-        // Too narrow for the bar, the line keeps to the numbers.
-        let narrow = screen(&app, 60, 30);
-        assert!(narrow.contains("Decision model  49%  377 MB/769 MB (0s)"), "{}", narrow);
         // A step with no download says what it's at.
         app.apply(AppEvent::Setup(StepEvent::Done(1)));
         app.apply(AppEvent::Setup(StepEvent::Note(2, "sl-mini".into())));
-        assert!(screen(&app, 100, 30).contains("Load model  sl-mini (0s)"));
-        // Done, the line goes for the notice.
+        let text = screen(&app, 100, 30);
+        assert!(text.contains("■ Downloaded decision model sl-mini (769 MB)") && text.contains("■ Load model  sl-mini (0s)"), "{}", text);
+        // A step done twice is noted once.
+        app.apply(AppEvent::Setup(StepEvent::Done(1)));
+        assert_eq!(app.entries.iter().filter(|e| matches!(e, Entry::Notice(n) if n.contains("decision model"))).count(), 1);
+        // Done, the live line goes for the notice; the steps stay.
         app.apply(AppEvent::SetupDone(Ok(())));
         assert!(!app.entries.iter().any(|e| matches!(e, Entry::Setup)));
+        assert!(app.entries.iter().any(|e| matches!(e, Entry::Notice(n) if n == "Downloaded embeddings (417 MB)")));
         assert!(app.entries.iter().any(|e| matches!(e, Entry::Notice(n) if n.starts_with("Setup complete in "))));
     }
 
