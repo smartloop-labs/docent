@@ -75,17 +75,24 @@ const SKIPPED: [&str; 10] =
 const LISTED: usize = 200;
 /// Characters of file contents sent with a prompt when nothing better is
 /// known of the model's window: what a 32k-token local model takes.
-pub const DEFAULT_BUDGET: usize = 60_000;
+pub const DEFAULT_BUDGET: usize = 32_000;
+/// Fewest characters of file contents one `explore` call returns, however
+/// narrow the window: two excerpts' worth.
+pub const LEAST_BUDGET: usize = 4_000;
 /// Most characters of file contents sent with one prompt, however wide the
 /// model's window: a turn's worth of reading, not the whole disk.
 pub const MOST_BUDGET: usize = 400_000;
 
-/// Characters of file contents a prompt may carry for a model with a
-/// `window` of tokens: two characters a token, so that the files take
-/// about half of it, between `DEFAULT_BUDGET` and `MOST_BUDGET`.
+/// Characters of file contents one `explore` call may return for a model
+/// with a `window` of tokens: a character a token. Code runs three to four
+/// characters a token, so a read takes about a third of the window, leaving
+/// the rest for the system prompt, the tools, what was read before, and the
+/// answer. At two characters a token a read filled the whole window, and an
+/// 8k-token model was given 60k characters: the prompt no longer fit, and
+/// the model failed without a word.
 pub fn budget_for(window: Option<u64>) -> usize {
     match window {
-        Some(tokens) => (usize::try_from(tokens).unwrap_or(usize::MAX).saturating_mul(2)).clamp(DEFAULT_BUDGET, MOST_BUDGET),
+        Some(tokens) => usize::try_from(tokens).unwrap_or(usize::MAX).clamp(LEAST_BUDGET, MOST_BUDGET),
         None => DEFAULT_BUDGET,
     }
 }
@@ -2640,8 +2647,11 @@ mod tests {
         }
 
         assert_eq!(budget_for(None), DEFAULT_BUDGET);
-        assert_eq!(budget_for(Some(32_768)), 65_536);
-        assert_eq!(budget_for(Some(4_096)), DEFAULT_BUDGET);
+        assert_eq!(budget_for(Some(32_768)), 32_768);
+        // A narrow window gets a narrow read: an 8k model's file reads
+        // leave room for the rest of its prompt and its answer.
+        assert_eq!(budget_for(Some(8_192)), 8_192);
+        assert_eq!(budget_for(Some(2_048)), LEAST_BUDGET);
         assert_eq!(budget_for(Some(1_048_576)), MOST_BUDGET);
         assert_eq!(cut("héllo", 2), "h");
     }
