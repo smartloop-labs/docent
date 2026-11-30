@@ -375,7 +375,7 @@ impl SetupSteps {
 
 fn queue_setup(list: &mut dyn Steps) -> SetupSteps {
     SetupSteps {
-        embeddings: list.add("Embeddings (bge-m3)"),
+        embeddings: list.add("Embeddings"),
         model: list.add("Decision model"),
         project: list.add("Default project"),
         load: list.add("Load model"),

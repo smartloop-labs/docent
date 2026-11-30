@@ -7,7 +7,7 @@
 //!
 //! ■ Agent 1.2.7                        667 MB
 //! ■ Start agent                    port 38540
-//! ■ Embeddings (bge-m3)                417 MB
+//! ■ Embeddings                         417 MB
 //! ■ Decision model sl-mini
 //!   ██████████████▋░░░░░░░░░░░░░░░   49%  377 MB/769 MB
 //! □ Default project

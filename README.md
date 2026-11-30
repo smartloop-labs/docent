@@ -61,7 +61,7 @@ the active download's bar in Smartloop pink:
 
 ```
 ■ Start agent                    port 50578
-■ Embeddings (bge-m3)                417 MB
+■ Embeddings                         417 MB
 ■ Decision model sl-mini
   ██████████████▋░░░░░░░░░░░░░░░   49%  377 MB/769 MB
 □ Default project
