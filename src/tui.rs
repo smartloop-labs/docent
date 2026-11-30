@@ -4973,11 +4973,10 @@ impl App {
     /// ╭───────────────────────────────────────────────────────────────────────────╮
     /// │                                                                           │
     /// │ █▀▀▀▄ ▄▀▀▀▄ ▄▀▀▀▀ █▀▀▀▀ █▄  █ ▀▀█▀▀    project  notes                     │
-    /// │ █   █ █   █ █     █▀▀▀  █ ▀▄█   █               5 docs · 2 connections    │
-    /// │ ▀▀▀▀   ▀▀▀   ▀▀▀▀ ▀▀▀▀▀ ▀   ▀   ▀      model    qwen3.5-2b +1 more        │
-    /// │ Frontier quality. Local first.         agent    ▰▰▰▱▱▱▱▱▱▱ 31% memory     │
-    /// │ by Smartloop · ? for shortcuts         account  mehfuz@smartloop.ai       │
-    /// │                                                 CLI 1.0.42 · agent 1.2.10 │
+    /// │ █   █ █   █ █     █▀▀▀  █ ▀▄█   █      model    qwen3.5-2b +1 more        │
+    /// │ ▀▀▀▀   ▀▀▀   ▀▀▀▀ ▀▀▀▀▀ ▀   ▀   ▀      agent    ▰▰▰▱▱▱▱▱▱▱ 31% memory     │
+    /// │ Frontier quality. Local first.         account  someone@example.com       │
+    /// │ by Smartloop · ? for shortcuts                  CLI 1.0.42 · agent 1.2.10 │
     /// │                                                                           │
     /// │ Here are some commands to get you started                                 │
     /// │   /login     sign in for web search and more models                       │
@@ -4996,22 +4995,10 @@ impl App {
         }
     }
 
-    /// The card's details, by label: the project and what it holds, the
+    /// The card's details, by label: the project, the
     /// agent's state and memory, who's signed in, and the versions.
     fn card_details(&self) -> Vec<(&'static str, Vec<Span<'static>>)> {
         let project = vec![Span::raw(self.project.as_ref().map_or("…".to_string(), |(_, name)| name.clone()))];
-        // What it holds, on a row of its own under it.
-        let documents = self.agent.as_ref().map_or(0, |a| a.documents);
-        let (ready, connecting) = self.connections.unwrap_or_default();
-        let plural = |n: usize, what: &str| format!("{} {}{}", n, what, if n == 1 { "" } else { "s" });
-        let mut holds = vec![Span::styled(
-            format!("{} · {}", plural(documents, "doc"), plural(ready + connecting, "connection")),
-            dim(),
-        )];
-        // The spinner while some are still connecting.
-        if connecting > 0 {
-            holds.push(Span::styled(format!(" {}", self.spinner()), Style::new().fg(pink())));
-        }
         // How much memory the enabled models take, which also says it's up;
         // the spinner before it while indexing. Without a figure, the mark
         // alone, as for a problem.
@@ -5048,7 +5035,6 @@ impl App {
         };
         vec![
             ("project", project),
-            ("", holds),
             ("model", model),
             ("agent", agent),
             ("account", account),
@@ -9562,13 +9548,14 @@ mod tests {
         // Short: the banner sits just above the prompt.
         let banner = rows.iter().position(|r| r.contains("█▀▀▀▄ ▄▀▀▀▄")).expect(&text);
         assert!(rows[banner].contains("project  Default"), "{}", text);
-        assert!(rows[banner + 1].contains("         0 docs · 0 connections"), "{}", text);
-        assert!(rows[banner + 2].contains("model    …"), "{}", text);
-        assert!(rows[banner + 3].contains(&format!("agent    {}", app.spinner())), "{}", text);
-        assert!(rows[banner + 4].contains("account  …"), "{}", text);
+        // What the project holds isn't on the card.
+        assert!(!text.contains("docs ·") && !text.contains("connections"), "{}", text);
+        assert!(rows[banner + 1].contains("model    …"), "{}", text);
+        assert!(rows[banner + 2].contains(&format!("agent    {}", app.spinner())), "{}", text);
+        assert!(rows[banner + 3].contains("account  …"), "{}", text);
         let versions = format!("         CLI {} · agent {}", env!("CARGO_PKG_VERSION"), framework::VERSION);
         assert!(rows[banner + 3].contains("Frontier quality. Local first."), "{}", text);
-        assert!(rows[banner + 4].contains("by Smartloop") && rows[banner + 5].contains(&versions), "{}", text);
+        assert!(rows[banner + 4].contains("by Smartloop") && rows[banner + 4].contains(&versions), "{}", text);
 
         // Filled in as the agent and the platform answer.
         let state = |state: &str| crate::AgentState { state: state.into(), memory: Some(31), documents: 5, pending: 0 };
@@ -9581,7 +9568,7 @@ mod tests {
         app.apply(AppEvent::Account(Some("mehfuz@smartloop.ai".into())));
         let filled = screen(&app, 80, 30);
         assert!(filled.contains("project  Default"), "{}", filled);
-        assert!(filled.contains(&format!("         5 docs · 2 connections {}", app.spinner())), "{}", filled);
+        assert!(!filled.contains("5 docs"), "{}", filled);
         assert!(filled.contains("agent    ▰▰▰▱▱▱▱▱▱▱ 31% memory"), "{}", filled);
         app.apply(AppEvent::Agent(app.project.as_ref().map(|p| p.0.clone()), Some(state("indexing"))));
         assert!(screen(&app, 80, 30).contains(&format!("agent    {} ▰▰▰▱▱▱▱▱▱▱ 31% memory", app.spinner())));
@@ -9598,10 +9585,10 @@ mod tests {
         let wide = screen(&app, 120, 30);
         let top = wide.lines().find(|r| r.starts_with('╭')).expect(&wide);
         assert!(top.ends_with('╮') && top.chars().count() < 100, "{}", wide);
-        assert!(rows[banner + 7].contains("Here are some commands to get you started"), "{}", text);
-        assert!(rows[banner + 8].contains("/login"), "{}", text);
+        assert!(rows[banner + 6].contains("Here are some commands to get you started"), "{}", text);
+        assert!(rows[banner + 7].contains("/login"), "{}", text);
         assert!(!text.contains("search the web"), "{}", text);
-        assert!(rows[banner - 2].starts_with('╭') && rows[banner + 11].starts_with('╰'), "{}", text);
+        assert!(rows[banner - 2].starts_with('╭') && rows[banner + 10].starts_with('╰'), "{}", text);
         for i in 0..40 {
             app.entries.push(Entry::Notice(format!("line {}", i)));
         }
