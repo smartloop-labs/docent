@@ -6755,14 +6755,14 @@ fn command_count(commands: &[String]) -> usize {
     n
 }
 
-/// `Run this command?` or `Run these 3 commands?`, naming the folder when
-/// it isn't the one docent was started in, shortened to fit `room`.
 /// What the prompt asks of a folder that's no project by any sign.
 fn adopt_question(root: &std::path::Path, room: usize) -> String {
     let what = "Make  a docent project?";
     format!("Make {} a docent project?", fit_path(&shown_folder(root), room.saturating_sub(what.len())))
 }
 
+/// `Run this command?` or `Run these 3 commands?`, naming the folder when
+/// it isn't the one docent was started in, shortened to fit `room`.
 fn run_question(root: &std::path::Path, commands: &[String], room: usize) -> String {
     let what = match command_count(commands) {
         1 => "Run this command".to_string(),
