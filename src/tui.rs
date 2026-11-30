@@ -443,6 +443,10 @@ enum Entry {
     /// A prompt's work all done: how long it took, from the prompt to its
     /// settling and any summary, and the tokens its replies streamed.
     Finished(Duration, u64),
+    /// The setup while it runs, on one line: the step it's at, as a model
+    /// downloading on a first start, with its bar. Drawn from the app's
+    /// `setup`, and gone once that's done, for the notice that says so.
+    Setup,
 }
 
 /// A file a reply wrote as it streamed: what it was before (`None`, new)
@@ -3005,9 +3009,16 @@ impl App {
     fn apply(&mut self, event: AppEvent) {
         match event {
             AppEvent::Setup(StepEvent::Warn(text)) => self.entries.push(Entry::Warning(text)),
-            AppEvent::Setup(event) => self.setup.apply(event),
+            AppEvent::Setup(event) => {
+                self.setup.apply(event);
+                // The step it's at shows in the conversation, from the first.
+                if !self.setup.steps.is_empty() && !self.entries.iter().any(|e| matches!(e, Entry::Setup)) {
+                    self.entries.push(Entry::Setup);
+                }
+            }
             AppEvent::SetupDone(Ok(())) => {
                 self.setup.finish();
+                self.entries.retain(|e| !matches!(e, Entry::Setup));
                 if let Some(took) = self.setup.took.filter(|_| !self.setup.steps.is_empty()) {
                     self.entries.push(Entry::Notice(format!("Setup complete in {}", format_duration(took))));
                 }
@@ -4827,24 +4838,13 @@ impl App {
         };
         // Indexing isn't shown: it runs in the background.
         match (&self.phase, &self.turn) {
-            // Setup says one step at a time, as a turn says what it's doing:
-            // the step running, with its download's bar while there is one.
-            (Phase::Setup, _) if self.setup.failure.is_none() => match self.setup.active() {
-                Some(step) => {
-                    let took = format_duration(step.started.map_or(Duration::ZERO, |t| t.elapsed()));
-                    match step.bytes {
-                        Some((done, total)) => {
-                            let mut spans = vec![spinner.clone(), Span::styled(format!("{}… ", step.label), dim())];
-                            spans.extend(bar_spans(done, total, 20));
-                            spans.push(Span::styled(format!(" ({})", took), dim()));
-                            lines.push(Line::from(spans));
-                        }
-                        None if step.detail.is_empty() => lines.push(working(step.label.clone(), took)),
-                        None => lines.push(working(step.label.clone(), format!("{} · {}", step.detail, took))),
-                    }
+            // Setup's steps are in the conversation, each with its bar: the
+            // line says only that the agent's being reached, before any.
+            (Phase::Setup, _) if self.setup.failure.is_none() => {
+                if self.setup.steps.is_empty() {
+                    lines.push(working("Connecting to the agent".to_string(), format_duration(self.setup.started.elapsed())));
                 }
-                None => lines.push(working("Connecting to the agent".to_string(), format_duration(self.setup.started.elapsed()))),
-            },
+            }
             (Phase::Connecting, _) => {
                 let took = format_duration(self.setup.started.elapsed());
                 lines.push(working("Connecting".to_string(), took));
@@ -5078,6 +5078,7 @@ impl App {
                 }
             }
             Entry::Finished(took, tokens) => lines.push(Line::styled(finished_line(*took, *tokens), dim())),
+            Entry::Setup => lines.push(setup_line(&self.setup, self.spinner(), width)),
         }
     }
 
@@ -5985,6 +5986,7 @@ fn entry_version(entry: &Entry) -> u64 {
             text.hash(&mut h)
         }
         Entry::Finished(took, tokens) => (took, tokens).hash(&mut h),
+        Entry::Setup => {}
     }
     h.finish()
 }
@@ -6698,6 +6700,42 @@ fn command_count(commands: &[String]) -> usize {
         }
     }
     n
+}
+
+/// The setup on one line: the step it's at, with its bar or what it's
+/// doing and for how long; the one to come next between two; the one that
+/// failed.
+///
+/// ```text
+/// ⠋ Decision model  ██████▋░░░░░░░░░░░░░   33%  377 MB/1.1 GB (12s)
+/// ```
+fn setup_line(setup: &StepList, spinner: &str, width: u16) -> Line<'static> {
+    let at = |state: State| setup.steps.iter().find(|s| s.state == state);
+    let Some(step) = at(State::Failed).or_else(|| at(State::Active)).or_else(|| at(State::Pending)).or_else(|| setup.steps.last()) else {
+        return Line::default();
+    };
+    if step.state == State::Failed {
+        return Line::from(vec![Span::styled("✗ ", Style::new().fg(Color::Red)), Span::raw(step.label.clone())]);
+    }
+    let mut spans = vec![Span::styled(format!("{} ", spinner), Style::new().fg(pink())), Span::raw(step.label.clone())];
+    if step.state == State::Active {
+        // The bar only where the line has room for it, so it doesn't wrap.
+        let room = (width as usize) >= unicode_width::UnicodeWidthStr::width(step.label.as_str()) + 52;
+        match step.bytes {
+            Some((done, total)) if !room && total > 0 => {
+                spans.push(Span::raw(format!("  {}%  {}/{}", done * 100 / total, format_size(done), format_size(total))))
+            }
+            Some((done, total)) => {
+                spans.push(Span::raw("  "));
+                spans.extend(bar_spans(done, total, 20));
+            }
+            None if step.detail.is_empty() => {}
+            None => spans.push(Span::styled(format!("  {}", step.detail), dim())),
+        }
+        let took = format_duration(step.started.map_or(Duration::ZERO, |t| t.elapsed()));
+        spans.push(Span::styled(format!(" ({})", took), dim()));
+    }
+    Line::from(spans)
 }
 
 /// `Run this command?` or `Run these 3 commands?`, naming the folder when
@@ -10681,25 +10719,41 @@ mod tests {
     }
 
     #[test]
-    fn setup_says_the_step_running_on_the_status_line() {
+    fn setup_says_the_step_it_is_at_on_one_line_of_the_conversation() {
         let mut app = app();
+        // Before any step, the status line says the agent's being reached.
+        assert!(screen(&app, 80, 30).contains("Connecting to the agent… ("));
         for event in [
-            StepEvent::Add("Start agent".into()),
-            StepEvent::Detail(0, "port 38540".into()),
-            StepEvent::Done(0),
+            StepEvent::Add("Embeddings".into()),
+            StepEvent::Add("Decision model".into()),
             StepEvent::Add("Load model".into()),
-            StepEvent::Start(1),
+            StepEvent::Progress(0, 1 << 30, 1 << 30),
+            StepEvent::Done(0),
         ] {
             app.apply(AppEvent::Setup(event));
         }
-        let text = screen(&app, 80, 30);
-        assert!(text.contains("Load model… (0s)"), "{}", text);
-        assert!(!text.contains("Booting up") && !text.contains("Start agent"), "{}", text);
-        app.apply(AppEvent::Setup(StepEvent::Add("Decision model".into())));
-        app.apply(AppEvent::Setup(StepEvent::Done(1)));
-        app.apply(AppEvent::Setup(StepEvent::Progress(2, 377 << 20, 769 << 20)));
+        assert_eq!(app.entries.iter().filter(|e| matches!(e, Entry::Setup)).count(), 1);
+        // Between two steps, the one to come.
         let text = screen(&app, 100, 30);
-        assert!(text.contains("Decision model… ") && text.contains("49%"), "{}", text);
+        assert!(text.contains("Decision model") && !text.contains("Embeddings") && !text.contains("Load model"), "{}", text);
+        app.apply(AppEvent::Setup(StepEvent::Progress(1, 377 << 20, 769 << 20)));
+        let text = screen(&app, 100, 30);
+        let row = text.lines().find(|l| l.contains("Decision model")).unwrap_or_else(|| panic!("{}", text));
+        assert!(row.contains("Decision model  ") && row.contains('█') && row.trim_end().ends_with("49%  377 MB/769 MB (0s)"), "{}", text);
+        // Only that step, and not on the status line too.
+        assert!(!text.contains("Embeddings") && !text.contains("Load model"), "{}", text);
+        assert!(!text.contains("Decision model…") && !text.contains("Connecting to the agent"), "{}", text);
+        // Too narrow for the bar, the line keeps to the numbers.
+        let narrow = screen(&app, 60, 30);
+        assert!(narrow.contains("Decision model  49%  377 MB/769 MB (0s)"), "{}", narrow);
+        // A step with no download says what it's at.
+        app.apply(AppEvent::Setup(StepEvent::Done(1)));
+        app.apply(AppEvent::Setup(StepEvent::Note(2, "sl-mini".into())));
+        assert!(screen(&app, 100, 30).contains("Load model  sl-mini (0s)"));
+        // Done, the line goes for the notice.
+        app.apply(AppEvent::SetupDone(Ok(())));
+        assert!(!app.entries.iter().any(|e| matches!(e, Entry::Setup)));
+        assert!(app.entries.iter().any(|e| matches!(e, Entry::Notice(n) if n.starts_with("Setup complete in "))));
     }
 
     #[test]
