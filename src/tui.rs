@@ -3425,7 +3425,10 @@ impl App {
     fn adopt_folder(&mut self, root: std::path::PathBuf, folder: String, projects: &[serde_json::Value]) {
         let field = |p: &serde_json::Value, k: &str| p[k].as_str().unwrap_or_default().to_string();
         let taken: Vec<(String, String)> = projects.iter().map(|p| (field(p, "id"), field(p, "name"))).collect();
-        let (name, existing) = adopted(&folder, &taken, |id| docent::folder(id).is_some());
+        // Another client's project of that name is never taken over: the
+        // new one is numbered past it.
+        let theirs: Vec<String> = projects.iter().filter(|p| !crate::is_docents(p)).map(|p| field(p, "id")).collect();
+        let (name, existing) = adopted(&folder, &taken, |id| theirs.iter().any(|t| t == id) || docent::folder(id).is_some());
         self.entries.push(Entry::Notice(match &existing {
             Some(_) => format!("Linking {} to project {}", root.display(), name),
             None => format!("Creating project {} for {}", name, root.display()),
@@ -3462,7 +3465,7 @@ impl App {
         let Overlay::Projects { rows, selected, deleting } = &mut self.overlay else { return };
         *deleting = false;
         let list: Vec<Project> = match result {
-            Ok(projects) => projects.iter().map(Project::from_json).collect(),
+            Ok(projects) => projects.iter().filter(|p| crate::is_docents(p)).map(Project::from_json).collect(),
             Err(e) => return *rows = Some(Err(e)),
         };
         let current = self.project.as_ref().map(|(id, _)| id.clone());
@@ -3920,7 +3923,7 @@ impl App {
     fn find_project(&mut self, wanted: String) {
         self.spawn(move |client, tx| {
             let _ = tx.send(match crate::try_fetch_projects(&client) {
-                Ok(list) => match list.iter().map(Project::from_json).find(|p| p.named(&wanted)) {
+                Ok(list) => match list.iter().filter(|p| crate::is_docents(p)).map(Project::from_json).find(|p| p.named(&wanted)) {
                     Some(project) => AppEvent::SwitchProject(project),
                     None => AppEvent::Error(format!("No project named {}; /project lists them", wanted)),
                 },
@@ -6043,11 +6046,8 @@ impl App {
 /// the last folder left current; without one, the current, else the first.
 fn home_project(projects: &[serde_json::Value]) -> Option<&serde_json::Value> {
     let flag = |p: &&serde_json::Value, k: &str| p[k].as_bool().unwrap_or_default();
-    projects
-        .iter()
-        .find(|p| flag(p, "system"))
-        .or_else(|| projects.iter().find(|p| flag(p, "current")))
-        .or_else(|| projects.first())
+    let ours = || projects.iter().filter(|p| crate::is_docents(p));
+    ours().find(|p| flag(p, "system")).or_else(|| ours().find(|p| flag(p, "current"))).or_else(|| ours().next())
 }
 
 /// The project a folder never linked gets, named after it: one already so
@@ -9062,7 +9062,7 @@ mod tests {
 
     #[test]
     fn home_chats_in_the_system_project_not_the_last_current() {
-        let project = |id: &str, system: bool, current: bool| serde_json::json!({ "id": id, "system": system, "current": current });
+        let project = |id: &str, system: bool, current: bool| serde_json::json!({ "id": id, "system": system, "current": current, "client": "docent" });
         let id = |list: &[serde_json::Value]| home_project(list).map(|p| p["id"].as_str().unwrap().to_string());
         // The project a folder left current loses to general_chat.
         let list = vec![project("p2", false, true), project("p1", true, false)];
@@ -9072,6 +9072,9 @@ mod tests {
         assert_eq!(id(&list).as_deref(), Some("p3"));
         assert_eq!(id(&list[..1]).as_deref(), Some("p2"));
         assert_eq!(id(&[]), None);
+        // Never another client's, current or not.
+        let list = vec![serde_json::json!({ "id": "p4", "current": true, "client": "studio" }), project("p5", false, false)];
+        assert_eq!(id(&list).as_deref(), Some("p5"));
     }
 
     #[test]
@@ -9971,11 +9974,14 @@ mod tests {
         app.entries.push(Entry::Notice("earlier".into()));
         app.input = "/project".into();
         app.submit();
-        let project = |id: &str, name: &str| serde_json::json!({ "id": id, "name": name });
-        app.apply(AppEvent::Projects(Ok(vec![project("p1", "Default"), project("p2", "Research")])));
+        let project = |id: &str, name: &str| serde_json::json!({ "id": id, "name": name, "client": "docent" });
+        // Studio's projects stay out of docent's list.
+        let studio = serde_json::json!({ "id": "p9", "name": "Slides", "client": "studio" });
+        app.apply(AppEvent::Projects(Ok(vec![project("p1", "Default"), studio, project("p2", "Research")])));
         let text = screen(&app, 80, 24);
         assert!(text.contains("› Default   ✓ current"), "{}", text);
         assert!(text.contains("  Research"), "{}", text);
+        assert!(!text.contains("Slides"), "{}", text);
 
         app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -9991,7 +9997,7 @@ mod tests {
         app.phase = Phase::Ready;
         app.project = Some(("p2".into(), "Research".into()));
         let project = |id: &str, name: &str, system| {
-            serde_json::json!({ "id": id, "name": name, "description": format!("about {}", name), "system": system })
+            serde_json::json!({ "id": id, "name": name, "description": format!("about {}", name), "system": system, "client": "docent" })
         };
         let list = || vec![project("p1", "general_chat", true), project("p2", "Research", false), project("p3", "Legal", false)];
         app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));

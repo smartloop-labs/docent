@@ -141,6 +141,13 @@ pub fn try_fetch_projects(client: &Client) -> Result<Vec<serde_json::Value>, Str
     }
 }
 
+/// Whether docent lists `project`: one marked docent's, or a system
+/// project (the agent's own, which every client shares). Another client's
+/// (Studio's), or one nobody has claimed, stays out of docent's lists.
+pub fn is_docents(project: &serde_json::Value) -> bool {
+    project["system"].as_bool().unwrap_or(false) || project["client"].as_str() == Some("docent")
+}
+
 /// Whether `project`, as the agent lists it, is nobody's yet: made before
 /// projects carried a client, or by a client that didn't say. One that is
 /// another client's (Studio's) is left alone, and so is a system project:
@@ -1122,6 +1129,14 @@ mod tests {
         assert!(super::needs_release(&serde_json::json!({"id": "p1", "system": true, "client": "docent"})));
         assert!(!super::needs_release(&serde_json::json!({"id": "p1", "system": true})));
         assert!(!super::needs_release(&serde_json::json!({"id": "p1", "system": false, "client": "docent"})));
+    }
+
+    #[test]
+    fn docent_lists_only_its_own_and_system_projects() {
+        assert!(super::is_docents(&serde_json::json!({"id": "p1", "client": "docent"})));
+        assert!(super::is_docents(&serde_json::json!({"id": "p1", "system": true, "client": ""})));
+        assert!(!super::is_docents(&serde_json::json!({"id": "p1", "client": "studio"})));
+        assert!(!super::is_docents(&serde_json::json!({"id": "p1"})));
     }
 
     use super::describe_agent;
