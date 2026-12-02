@@ -19,6 +19,7 @@ mod lsp;
 mod mcp;
 mod prerun;
 mod progress;
+mod sessions;
 mod skills;
 mod summary;
 mod tui;
@@ -60,7 +61,8 @@ struct RunArgs {
     /// Project ID to use; prompts for one when omitted
     #[arg(long, short)]
     project: Option<String>,
-    /// Session ID to resume; a fresh one is created when omitted
+    /// Session ID to resume, in the project it was in; a fresh one is
+    /// created when omitted
     #[arg(long, short)]
     session: Option<String>,
 }

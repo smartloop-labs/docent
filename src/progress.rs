@@ -18,7 +18,7 @@
 //! ```
 //!
 //! On a terminal the list redraws in place: finished steps stay put, the
-//! active one carries a progress bar in Smartloop pink while it downloads,
+//! active one carries a progress bar in the accent color (the theme's blue) while it downloads,
 //! and otherwise its elapsed time, so a slow step (macOS checking a fresh
 //! framework on first launch) visibly isn't stuck. Off a terminal (logs, CI)
 //! each step prints one line when it finishes.
@@ -274,7 +274,7 @@ impl Checklist {
             State::Done => format!("{}■{} {}{}", GREEN, RESET, label, detail),
             State::Failed => format!("{}✗{} {}", RED, RESET, label.trim_end()),
             State::Pending => format!("{}□ {}{}", DIM, label.trim_end(), RESET),
-            State::Active => format!("{}■{} {}{}", pink(), RESET, label, detail),
+            State::Active => format!("{}■{} {}{}", accent(), RESET, label, detail),
         };
         // Escape braces so the line can sit in an indicatif template.
         let line = line.replace('{', "{{").replace('}', "}}");
@@ -291,10 +291,10 @@ impl Checklist {
             return;
         }
         self.printed = true;
-        let pink = pink();
+        // The wordmark in magenta, the slot nearest the brand's pink.
         self.multi.suspend(|| {
             for row in crate::BANNER {
-                eprintln!("{}{}{}", pink, row, RESET);
+                eprintln!("{}{}{}", MAGENTA, row, RESET);
             }
             eprintln!();
         });
@@ -313,16 +313,15 @@ const BOLD: &str = "\x1b[1m";
 const DIM: &str = "\x1b[2m";
 const GREEN: &str = "\x1b[32m";
 const RED: &str = "\x1b[31m";
+const MAGENTA: &str = "\x1b[35m";
 const RESET: &str = "\x1b[0m";
 
-/// Smartloop brand pink (#e55d9c, `--sl-brand-primary` in the studio app),
-/// in 24-bit color where the terminal supports it and the nearest 256-color
-/// shade elsewhere (Terminal.app has no truecolor).
-fn pink() -> &'static str {
-    let truecolor = std::env::var("COLORTERM")
-        .map(|v| v.contains("truecolor") || v.contains("24bit"))
-        .unwrap_or(false);
-    if truecolor { "\x1b[38;2;229;93;156m" } else { "\x1b[38;5;169m" }
+/// The accent color: ANSI blue, so the terminal's theme picks its shade as
+/// it does for the green and red marks. Themes keep magenta pink or purple
+/// whatever their hue, but many put their own accent in the blue slot
+/// (Omarchy's Osaka Jade and Gruvbox, for two).
+fn accent() -> &'static str {
+    "\x1b[34m"
 }
 
 /// A finished, failed or pending step: just its line.
@@ -363,7 +362,7 @@ fn bar_line(done: u64, total: u64) -> String {
     let fraction = (done as f64 / total as f64).clamp(0.0, 1.0);
     format!(
         "{}{}{}  {:>3}%  {}/{}",
-        pink(),
+        accent(),
         progress_bar(fraction),
         RESET,
         (fraction * 100.0) as u64,

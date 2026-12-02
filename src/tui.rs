@@ -68,9 +68,13 @@ const USAGE_BAR: usize = 30;
 /// A bar turning in brackets.
 const SPINNER: [&str; 4] = ["[-]", "[\\]", "[|]", "[/]"];
 
-/// Run the app until the user quits, then print the session id so the
-/// conversation can be resumed with `--session`.
+/// Run the app until the user quits, then print how the session went and
+/// the command that resumes it with `--session`.
 pub fn run(client: &Client, prompt: Option<String>, project: Option<String>, session: Option<String>) {
+    let started = Instant::now();
+    let asked = session.clone();
+    // A session resumed goes back to its own project, unless one's asked for.
+    let project = project.or_else(|| session.as_deref().and_then(crate::sessions::project_of));
     let runtime = tokio::runtime::Runtime::new()
         .unwrap_or_else(|e| crate::fail(format!("Failed to start async runtime: {}", e)));
     let mut terminal = ratatui::init();
@@ -120,9 +124,75 @@ pub fn run(client: &Client, prompt: Option<String>, project: Option<String>, ses
         eprintln!("Stopped the agent this session started");
     }
     match result {
-        Ok(session) => eprintln!("session: {}", session),
+        Ok(mut exit) => {
+            exit.resumed = asked.as_deref() == Some(exit.session.as_str());
+            // `-s` alone finds the project again once it's recorded.
+            exit.remembered = exit
+                .project
+                .as_ref()
+                .is_some_and(|(id, _)| crate::sessions::project_of(&exit.session).as_deref() == Some(id.as_str()));
+            let color = std::io::IsTerminal::is_terminal(&std::io::stderr());
+            eprint!("{}", exit_screen(&exit, started.elapsed(), color));
+        }
         Err(e) => crate::fail(e),
     }
+}
+
+/// How the chat ended, for the screen printed once the terminal is back.
+struct Exit {
+    session: String,
+    /// The project chatted in, `(id, name)`, if one was opened.
+    project: Option<(String, String)>,
+    /// Messages sent in this session since it began or was last cleared.
+    prompts: usize,
+    /// Whether the session is the one asked for with `--session`, so it
+    /// has history from before even with nothing sent this time.
+    resumed: bool,
+    /// Whether the session's project is recorded, so `--session` alone
+    /// reopens it there; otherwise the command names the project too.
+    remembered: bool,
+}
+
+/// What's printed on quitting: how long the chat ran and what it did, and
+/// the command that picks the conversation up again, or that there's
+/// nothing to pick up. Colors are palette slots, like the rest of docent.
+fn exit_screen(exit: &Exit, elapsed: Duration, color: bool) -> String {
+    let paint = |code: &str, text: &str| {
+        if color { format!("\x1b[{}m{}\x1b[0m", code, text) } else { text.to_string() }
+    };
+    let dim = |text: &str| paint("2", text);
+    let mut facts = vec![crate::progress::format_duration(elapsed)];
+    match exit.prompts {
+        0 => {}
+        1 => facts.push("1 message".to_string()),
+        n => facts.push(format!("{} messages", n)),
+    }
+    if let Some((_, name)) = &exit.project {
+        facts.push(format!("project {}", name));
+    }
+    let mut out = String::from("\n");
+    out.push_str(&format!("{} {}\n\n", paint("35", "■ Docent session ended"), dim(&format!("· {}", facts.join(" · ")))));
+    if exit.prompts == 0 && !exit.resumed {
+        out.push_str(&format!("{}\n\n", dim("Nothing was sent, so there's no conversation to resume.")));
+        return out;
+    }
+    let mut command = String::from("docent");
+    if let Some((id, _)) = exit.project.as_ref().filter(|_| !exit.remembered) {
+        command.push_str(&format!(" -p {}", shell_word(id)));
+    }
+    command.push_str(&format!(" -s {}", shell_word(&exit.session)));
+    out.push_str(&format!("{}\n", dim("Pick up this conversation where it left off:")));
+    out.push_str(&format!("  {}\n\n", paint("1", &command)));
+    out.push_str(&format!("{} {}\n", dim("Session ID:"), exit.session));
+    out.push_str(&format!("{}\n\n", dim("Keep it to come back later; a plain `docent` starts a fresh session.")));
+    out
+}
+
+/// `word`, quoted for a POSIX shell when it holds more than plain
+/// characters, so the resume command pastes as it is.
+fn shell_word(word: &str) -> String {
+    let plain = !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/@+=".contains(c));
+    if plain { word.to_string() } else { format!("'{}'", word.replace('\'', "'\\''")) }
 }
 
 /// What background work reports to the app.
@@ -962,11 +1032,11 @@ fn prose_lines(markdown: &str, width: u16) -> Vec<Line<'static>> {
     lines
 }
 
-/// Base16 Ocean Dark, the theme tui-markdown highlights code in: its
-/// background and plain text. Behind every code line, the colours read
-/// the same on a light terminal as on a dark one, and a block shows as one.
-const CODE_BG: Color = Color::Rgb(43, 48, 59);
-const CODE_FG: Color = Color::Rgb(192, 197, 206);
+/// A code block's background and plain text: the terminal's own, so code
+/// reads in the theme it's shown in, light or dark, as the prose does.
+/// Its syntax colors become the theme's too (`slot`).
+const CODE_BG: Color = Color::Reset;
+const CODE_FG: Color = Color::Reset;
 /// Columns a tab in code takes it to.
 const CODE_TAB: usize = 4;
 /// Columns of background either side of the code in a block.
@@ -994,26 +1064,69 @@ fn code_lines(markdown: &str, width: u16) -> Vec<Line<'static>> {
                     column += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
                 }
             }
-            let mut style = span.style.bg(CODE_BG);
-            if style.fg.is_none() {
-                style = style.fg(CODE_FG);
+            let mut style = span.style.bg(CODE_BG).fg(span.style.fg.map_or(CODE_FG, slot));
+            if span.style.fg == Some(CODE_COMMENT) {
+                style = style.add_modifier(Modifier::DIM);
             }
             spans.push(Span::styled(text, style));
         }
-        rows.push((spans, CODE_BG));
+        rows.push((spans, dim()));
     }
     block_lines(rows, width)
 }
 
-/// Background of a line put in by a change, and of one taken out.
-const ADDED_BG: Color = Color::Rgb(31, 58, 43);
-const REMOVED_BG: Color = Color::Rgb(69, 37, 41);
+/// Base16 Ocean Dark's comment color: drawn as dim plain text, as the rest
+/// of Docent's faint text is. Its gray slot can't be trusted: Solarized
+/// Dark makes bright black the background itself.
+const CODE_COMMENT: Color = Color::Rgb(0x65, 0x73, 0x7e);
+
+/// The terminal slot for a color tui-markdown highlights code in, from
+/// Base16 Ocean Dark: its plain text and comments the terminal's,
+/// and each accent the slot nearest its hue, so the terminal's theme picks
+/// every shade. Named colors pass through.
+fn slot(color: Color) -> Color {
+    let Color::Rgb(r, g, b) = color else { return color };
+    match (r, g, b) {
+        (0xbf, 0x61, 0x6a) | (0xab, 0x79, 0x67) => return Color::Red,
+        (0xd0, 0x87, 0x70) | (0xeb, 0xcb, 0x8b) => return Color::Yellow,
+        (0xa3, 0xbe, 0x8c) => return Color::Green,
+        (0x96, 0xb5, 0xb4) => return Color::Cyan,
+        (0x8f, 0xa1, 0xb3) => return Color::Blue,
+        (0xb4, 0x8e, 0xad) => return Color::Magenta,
+        _ => {}
+    }
+    let (max, min) = (r.max(g).max(b) as f32, r.min(g).min(b) as f32);
+    if max == 0.0 || (max - min) / max < 0.25 {
+        return CODE_FG;
+    }
+    let (r, g, b) = (r as f32, g as f32, b as f32);
+    let hue = if max == r {
+        (60.0 * (g - b) / (max - min)).rem_euclid(360.0)
+    } else if max == g {
+        60.0 * (b - r) / (max - min) + 120.0
+    } else {
+        60.0 * (r - g) / (max - min) + 240.0
+    };
+    match hue as u32 {
+        0..12 | 330.. => Color::Red,
+        12..70 => Color::Yellow,
+        70..160 => Color::Green,
+        160..200 => Color::Cyan,
+        200..260 => Color::Blue,
+        _ => Color::Magenta,
+    }
+}
+
+/// Background of a line put in by a change, and of one taken out: the
+/// terminal's, with the line's text in the theme's green or red instead.
+const ADDED_BG: Color = Color::Reset;
+const REMOVED_BG: Color = Color::Reset;
 
 /// A file's change laid out as a block, the way opencode shows an edit:
 /// a line naming the file with what the change adds and removes, then
-/// each hunk under its `@@` header, every line numbered in the old and
-/// the new file, those put in on a green background and those taken out
-/// on a red one, with their sign ahead of them.
+/// its hunks, a dim `⋯` between them, each line numbered once (where it
+/// is in the new file, or in the old for one taken out), those put in
+/// green and those taken out red, with their sign ahead of them.
 fn diff_lines(diff: &files::Diff, width: u16) -> Vec<Line<'static>> {
     use files::DiffLine;
     let mut head = vec![
@@ -1025,8 +1138,7 @@ fn diff_lines(diff: &files::Diff, width: u16) -> Vec<Line<'static>> {
         head.push(Span::styled(format!(" −{}", diff.removed), Style::new().fg(Color::Red)));
     }
     let mut lines = vec![Line::from(head)];
-    // The gutter holds the old and the new line number, as wide as the
-    // largest; a new file's lines have only the new one.
+    // The gutter holds one line number, as wide as the largest.
     let largest = diff.lines.iter().map(|l| match l {
         DiffLine::Keep(o, n, _) => (*o).max(*n),
         DiffLine::Add(n, _) => *n,
@@ -1034,73 +1146,73 @@ fn diff_lines(diff: &files::Diff, width: u16) -> Vec<Line<'static>> {
         _ => 0,
     }).max().unwrap_or(0);
     let digits = largest.to_string().len().max(2);
-    let number = |n: Option<usize>| match n {
-        Some(n) => format!("{:>digits$}", n),
-        None => " ".repeat(digits),
+    let gutter = |n: usize, bg: Color| {
+        Span::styled(format!("{:>digits$} ", n), Style::new().fg(CODE_FG).bg(bg).add_modifier(Modifier::DIM))
     };
-    let gutter = |old: Option<usize>, new: Option<usize>, bg: Color| {
-        let text = if diff.created { format!("{} ", number(new)) } else { format!("{} {} ", number(old), number(new)) };
-        Span::styled(text, Style::new().fg(CODE_FG).bg(bg).add_modifier(Modifier::DIM))
-    };
-    let code = |text: &str, bg: Color| Span::styled(expand_tabs(text, CODE_TAB), Style::new().fg(CODE_FG).bg(bg));
-    let rows: Vec<(Vec<Span<'static>>, Color)> = diff
+    let mut hunks = 0;
+    let code = |text: &str, fg: Color, bg: Color| Span::styled(expand_tabs(text, CODE_TAB), Style::new().fg(fg).bg(bg));
+    let rows: Vec<(Vec<Span<'static>>, Style)> = diff
         .lines
         .iter()
-        .map(|line| match line {
-            DiffLine::Hunk { old, new } => {
-                let header = format!("@@ -{},{} +{},{} @@", old.0, old.1, new.0, new.1);
-                (vec![Span::styled(header, Style::new().fg(CODE_FG).bg(CODE_BG).add_modifier(Modifier::DIM))], CODE_BG)
+        .filter_map(|line| Some(match line {
+            DiffLine::Hunk { .. } => {
+                hunks += 1;
+                if hunks == 1 {
+                    return None;
+                }
+                (vec![Span::styled(format!("{:>digits$}", "⋯"), Style::new().fg(CODE_FG).bg(CODE_BG).add_modifier(Modifier::DIM))], dim())
             }
-            DiffLine::Keep(old, new, text) => {
-                (vec![gutter(Some(*old), Some(*new), CODE_BG), Span::styled(" ", Style::new().bg(CODE_BG)), code(text, CODE_BG)], CODE_BG)
+            DiffLine::Keep(_, new, text) => {
+                (vec![gutter(*new, CODE_BG), Span::styled(" ", Style::new().bg(CODE_BG)), code(text, CODE_FG, CODE_BG)], dim())
             }
             DiffLine::Add(new, text) => (
                 vec![
-                    gutter(None, Some(*new), ADDED_BG),
+                    gutter(*new, ADDED_BG),
                     Span::styled("+", Style::new().fg(Color::Green).bg(ADDED_BG)),
-                    code(text, ADDED_BG),
+                    code(text, Color::Green, ADDED_BG),
                 ],
-                ADDED_BG,
+                Style::new().fg(Color::Green),
             ),
             DiffLine::Remove(old, text) => (
                 vec![
-                    gutter(Some(*old), None, REMOVED_BG),
+                    gutter(*old, REMOVED_BG),
                     Span::styled("-", Style::new().fg(Color::Red).bg(REMOVED_BG)),
-                    code(text, REMOVED_BG),
+                    code(text, Color::Red, REMOVED_BG),
                 ],
-                REMOVED_BG,
+                Style::new().fg(Color::Red),
             ),
             DiffLine::Fold(n) => (
                 vec![Span::styled(format!("… {} more lines", n), Style::new().fg(CODE_FG).bg(CODE_BG).add_modifier(Modifier::DIM))],
-                CODE_BG,
+                dim(),
             ),
-        })
+        }))
         .collect();
     lines.extend(block_lines(rows, width));
     lines
 }
 
-/// Rows of spans laid out as a block: each split into rows of `width`
-/// rather than wrapped as prose, each row filled with its background to
-/// the width, with `CODE_PAD` columns of background either side and a row
-/// of it below.
-fn block_lines(rows: Vec<(Vec<Span<'static>>, Color)>, width: u16) -> Vec<Line<'static>> {
+/// Rows of spans laid out as a block: each split
+/// into rows of `width` rather than wrapped as prose, behind a `┃` bar in
+/// its row's style (dim for code, green or red for a changed line), the
+/// bar and a space taking `CODE_PAD` columns, and a blank row below. Only
+/// terminal slots: no background, so the block reads in any theme.
+fn block_lines(rows: Vec<(Vec<Span<'static>>, Style)>, width: u16) -> Vec<Line<'static>> {
     let pad = if width as usize > 2 * CODE_PAD { CODE_PAD } else { 0 };
     let width = (width as usize).saturating_sub(2 * pad);
     let mut out = Vec::new();
-    for (spans, bg) in rows {
+    for (spans, bar) in rows {
         if width == 0 {
             out.push(Line::from(spans));
             continue;
         }
-        let (mut row, mut used): (Vec<Span<'static>>, usize) = (margin(pad, bg), 0);
+        let (mut row, mut used): (Vec<Span<'static>>, usize) = (margin(pad, bar), 0);
         for span in spans {
             let mut piece = String::new();
             for c in span.content.chars() {
                 let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
                 if used + w > width && used > 0 {
                     row.push(Span::styled(std::mem::take(&mut piece), span.style));
-                    out.push(filled(std::mem::replace(&mut row, margin(pad, bg)), used, width + pad, bg));
+                    out.push(Line::from(std::mem::replace(&mut row, margin(pad, bar))));
                     used = 0;
                 }
                 piece.push(c);
@@ -1110,10 +1222,10 @@ fn block_lines(rows: Vec<(Vec<Span<'static>>, Color)>, width: u16) -> Vec<Line<'
                 row.push(Span::styled(piece, span.style));
             }
         }
-        out.push(filled(row, used, width + pad, bg));
+        out.push(Line::from(row));
     }
     if width > 0 && !out.is_empty() {
-        out.push(filled(margin(pad, CODE_BG), 0, width + pad, CODE_BG));
+        out.push(Line::default());
     }
     out
 }
@@ -1124,18 +1236,10 @@ fn tasks_key() -> &'static str {
     if std::env::var_os("TMUX").is_some() { "ctrl+b ctrl+b" } else { "ctrl+b" }
 }
 
-/// The `pad` columns of background `bg` a code row starts with.
-fn margin(pad: usize, bg: Color) -> Vec<Span<'static>> {
-    if pad == 0 { Vec::new() } else { vec![Span::styled(" ".repeat(pad), Style::new().fg(CODE_FG).bg(bg))] }
-}
-
-/// `row`, `used` columns of code past its margin, filled with `bg` to
-/// `width` more.
-fn filled(mut row: Vec<Span<'static>>, used: usize, width: usize, bg: Color) -> Line<'static> {
-    if used < width {
-        row.push(Span::styled(" ".repeat(width - used), Style::new().fg(CODE_FG).bg(bg)));
-    }
-    Line::from(row)
+/// The `pad` columns a block row starts with: its bar, in `bar`, then
+/// spaces.
+fn margin(pad: usize, bar: Style) -> Vec<Span<'static>> {
+    if pad == 0 { Vec::new() } else { vec![Span::styled("┃", bar), Span::raw(" ".repeat(pad - 1))] }
 }
 
 /// tui-markdown's styles, but with table borders dim like ours (its dark
@@ -1150,6 +1254,34 @@ impl tui_markdown::StyleSheet for Markdown {
     /// which is the background color in some themes and hides the table.
     fn table_border(&self) -> Style {
         dim()
+    }
+
+    /// Inline code in the theme's cyan on the terminal's background, in
+    /// place of white on black, a dark chip on a light theme.
+    fn code(&self) -> Style {
+        Style::new().fg(Color::Cyan)
+    }
+
+    /// Headings in the accent and the terminal's text, bold, in place of
+    /// a cyan background and the bright cyan slot, which some themes make
+    /// a gray (Solarized).
+    fn heading(&self, level: u8) -> Style {
+        match level {
+            1 => Style::new().fg(accent()).bold().underlined(),
+            2 => Style::new().fg(accent()).bold(),
+            3 => Style::new().bold(),
+            _ => Style::new().bold().italic(),
+        }
+    }
+
+    /// List bullets in the accent, in place of the bright blue slot.
+    fn list_marker(&self) -> Style {
+        Style::new().fg(accent())
+    }
+
+    /// Front matter in yellow, in place of the bright yellow slot.
+    fn metadata_block(&self) -> Style {
+        Style::new().fg(Color::Yellow)
     }
 
     /// The ``` drawn above and below a code block by default; none drops
@@ -1711,12 +1843,22 @@ struct App {
     models_checked: bool,
     /// This month's credits, read with `search`.
     credits: Option<CreditUsage>,
+    /// The session and project last recorded together, so each pair is
+    /// written once.
+    remembered: Option<(String, String)>,
+    /// The session was asked for with `--session`: the welcome says where
+    /// it left off.
+    resuming: bool,
+    /// Whether the welcome back, or the pointer to the last session, was
+    /// given: once, for the project first opened.
+    greeted: bool,
     quit: bool,
 }
 
 impl App {
     fn new(client: Client, prompt: Option<String>, project: Option<String>, session: Option<String>) -> Self {
         let (tx, rx) = unbounded_channel();
+        let resuming = session.is_some();
         App {
             client,
             tx,
@@ -1796,13 +1938,16 @@ impl App {
             update: None,
             models_checked: false,
             credits: None,
+            remembered: None,
+            resuming,
+            greeted: false,
             quit: false,
         }
     }
 
-    /// The event loop. Returns the session id, or an error that should
+    /// The event loop. Returns how the chat ended, or an error that should
     /// print once the terminal is restored.
-    async fn run(mut self, terminal: &mut DefaultTerminal) -> Result<String, String> {
+    async fn run(mut self, terminal: &mut DefaultTerminal) -> Result<Exit, String> {
         self.start_setup();
         let mut keys = EventStream::new();
         let mut tick = tokio::time::interval(TICK);
@@ -1842,7 +1987,8 @@ impl App {
         // Nothing started here outlives it: a dev server left behind would
         // hold its port, unseen.
         self.stop_jobs(|_| true);
-        Ok(self.session)
+        let prompts = self.entries.iter().filter(|e| matches!(e, Entry::User(_))).count();
+        Ok(Exit { session: self.session, project: self.project, prompts, resumed: false, remembered: false })
     }
 
     // ----- background work -------------------------------------------------
@@ -2193,6 +2339,14 @@ impl App {
         // Made per turn: the agent picks its port once it's up, and a new
         // one each time it restarts.
         let chat = chat::openai_client(crate::api_url());
+        // Recorded on its first turn, so `--session` alone finds the
+        // project again.
+        if self.remembered.as_ref() != Some(&(self.session.clone(), project.clone())) {
+            if let Err(e) = crate::sessions::remember(&self.session, &project) {
+                self.entries.push(Entry::Warning(format!("Couldn't record this session's project: {}", e)));
+            }
+            self.remembered = Some((self.session.clone(), project.clone()));
+        }
         let (tx, session, client) = (self.tx.clone(), self.session.clone(), self.client.clone());
         let (files_dir, whole) = (sent.files_dir.clone(), sent.whole.clone());
         let task = tokio::spawn(async move {
@@ -3049,14 +3203,17 @@ impl App {
         match event {
             AppEvent::Setup(StepEvent::Warn(text)) => self.entries.push(Entry::Warning(text)),
             AppEvent::Setup(event) => {
-                // A step that finishes stays in the conversation as a notice,
-                // like any other, e.g. `■ Embeddings  417 MB`.
+                // A step that did real work stays in the conversation as a
+                // notice, like any other, e.g. `■ Downloaded embeddings
+                // (417 MB)`. Starting the agent, loading the model and the
+                // like only show while they run: the card says where they
+                // ended up.
                 let finished = match event {
                     StepEvent::Done(i) => self.setup.steps.get(i).is_some_and(|s| s.state != State::Done).then_some(i),
                     _ => None,
                 };
                 self.setup.apply(event);
-                if let Some(i) = finished {
+                if let Some(i) = finished.filter(|&i| step_worth_noting(&self.setup.steps[i])) {
                     let text = step_notice(&self.setup.steps[i]);
                     self.entries.retain(|e| !matches!(e, Entry::Setup));
                     self.entries.push(Entry::Notice(text));
@@ -3069,7 +3226,9 @@ impl App {
             AppEvent::SetupDone(Ok(())) => {
                 self.setup.finish();
                 self.entries.retain(|e| !matches!(e, Entry::Setup));
-                if let Some(took) = self.setup.took.filter(|_| !self.setup.steps.is_empty()) {
+                // Timed only after work worth noting, a first install's
+                // downloads say; an everyday start just shows the card.
+                if let Some(took) = self.setup.took.filter(|_| self.setup.steps.iter().any(step_worth_noting)) {
                     self.entries.push(Entry::Notice(format!("Setup complete in {}", format_duration(took))));
                 }
                 self.phase = Phase::Connecting;
@@ -3388,6 +3547,7 @@ impl App {
                 self.load_skills();
                 self.load_connections();
                 self.load_account();
+                self.greet();
                 if let Some(prompt) = self.pending_prompt.take() {
                     let making = self.making(&prompt);
                     self.send_turn(prompt.clone(), prompt, Vec::new(), making);
@@ -3395,6 +3555,64 @@ impl App {
             }
             None => self.entries.push(Entry::Error("No projects found; create one with /project new <name>".to_string())),
         }
+    }
+
+    /// What happened last, said once the first project opens: a session
+    /// resumed gets where it left off, what was asked in it and its last
+    /// exchange; a fresh one, what the project's last session was about.
+    fn greet(&mut self) {
+        if std::mem::replace(&mut self.greeted, true) {
+            return;
+        }
+        let now = std::time::SystemTime::now();
+        if self.resuming {
+            let Some(history) = crate::sessions::history(&self.session) else {
+                if crate::is_local() {
+                    self.entries.push(Entry::Warning(format!(
+                        "No earlier messages found for session {}; it starts from here",
+                        self.session
+                    )));
+                }
+                return;
+            };
+            let prompts = history.prompts();
+            let project = self.project.as_ref().map(|(_, name)| format!(" in {}", name)).unwrap_or_default();
+            self.entries.push(Entry::Notice(format!(
+                "Welcome back: resuming your session from {}{} · {}",
+                crate::sessions::ago(history.modified, now),
+                project,
+                messages(history.messages.len())
+            )));
+            if let Some(asked) = asked_line(&prompts) {
+                self.entries.push(Entry::Notice(asked));
+            }
+            // The last exchange, as it was: the prompt, if the last message
+            // the user sent was theirs, and the reply that ended it.
+            let last_user = history.messages.iter().rev().find(|m| m.user);
+            if let Some(prompt) = last_user.and_then(|m| crate::sessions::own_prompt(&m.content)) {
+                self.entries.push(Entry::User(prompt));
+            }
+            if let Some(reply) = history.last_reply() {
+                self.entries.push(Entry::Reply(Reply { text: reply.to_string(), ..Default::default() }));
+            }
+            self.entries.push(Entry::Notice("Pick up where it left off: the agent has the whole conversation".to_string()));
+            return;
+        }
+        let Some((id, _)) = self.project.as_ref() else { return };
+        let Some((last, _)) = crate::sessions::latest_in(id, &self.session) else { return };
+        let Some(history) = crate::sessions::history(&last) else { return };
+        let modified = history.modified;
+        // Only one still fresh: a week on, it's not "last time" any more.
+        if now.duration_since(modified).is_ok_and(|d| d > Duration::from_secs(7 * 86400)) {
+            return;
+        }
+        let Some(prompt) = history.prompts().pop() else { return };
+        self.entries.push(Entry::Notice(format!(
+            "Last time here ({}, {}): {}",
+            crate::sessions::ago(modified, now),
+            messages(history.messages.len()),
+            quoted(&prompt)
+        )));
     }
 
     /// The folder asked about, answered: `make` gives it a project of its
@@ -4990,7 +5208,7 @@ impl App {
     fn agent_mark(&self) -> Span<'static> {
         match self.agent.as_ref().map(|a| a.state.as_str()) {
             Some("healthy") => Span::styled("■", Style::new().fg(Color::Green)),
-            None | Some("indexing") => Span::styled(self.spinner(), Style::new().fg(pink())),
+            None | Some("indexing") => Span::styled(self.spinner(), Style::new().fg(accent())),
             Some(problem) => Span::styled(format!("■ {}", problem), Style::new().fg(Color::Red)),
         }
     }
@@ -5049,7 +5267,7 @@ impl App {
         // Styled per span: the rows are taken apart into spans below.
         let mut left: Vec<Line<'static>> = crate::BANNER
             .iter()
-            .map(|row| Line::from(Span::styled(*row, Style::new().fg(pink()))))
+            .map(|row| Line::from(Span::styled(*row, Style::new().fg(Color::Magenta))))
             .collect();
         left.push(Line::from(Span::styled("Frontier quality. Local first.", dim())));
         left.push(Line::from(Span::styled("by Smartloop · ? for shortcuts", dim())));
@@ -5159,7 +5377,7 @@ impl App {
             Entry::Error(text) => lines.push(error_line(text)),
             Entry::Summary(text) => {
                 lines.push(Line::from(vec![
-                    Span::styled("■ ", Style::new().fg(pink())),
+                    Span::styled("■ ", Style::new().fg(accent())),
                     Span::styled("Summary", Style::new().add_modifier(Modifier::BOLD)),
                 ]));
                 for line in prose_lines(text, reply_width(width)) {
@@ -5276,7 +5494,7 @@ impl App {
         let adopting = self.adopting() && self.input.is_empty();
         let asked = adopting || (self.asking() && self.input.is_empty());
         let rules = if shell {
-            Style::new().fg(pink())
+            Style::new().fg(accent())
         } else if asked {
             Style::new().fg(Color::Yellow)
         } else {
@@ -5299,7 +5517,7 @@ impl App {
         } else {
             "> "
         };
-        let mark = if asked { Color::Yellow } else { pink() };
+        let mark = if asked { Color::Yellow } else { accent() };
         let prompt = Span::styled(label, Style::new().fg(mark).bold());
         // A token or password shows as dots.
         let input = if self.secret() {
@@ -5361,7 +5579,7 @@ impl App {
     }
 
     /// `  /models     models: enable, disable, download`, one per matching
-    /// command, the highlighted one in pink. A table `width` wide: names in
+    /// command, the highlighted one in the accent color. A table `width` wide: names in
     /// a column as wide as the longest, descriptions wrapped under their
     /// own column. At most `HINT_ROWS` rows show, around the highlighted
     /// one.
@@ -5379,7 +5597,7 @@ impl App {
             .enumerate()
             .map(|(i, (name, what))| {
                 let (mark, style) = if i == at {
-                    ("› ", Style::new().fg(pink()).bold())
+                    ("› ", Style::new().fg(accent()).bold())
                 } else {
                     ("  ", dim())
                 };
@@ -5458,10 +5676,10 @@ impl App {
             };
             let chosen = selected == Some(i);
             let mark = if chosen { "› " } else { "  " };
-            let name = if chosen { Style::new().fg(pink()).bold() } else { key_style() };
+            let name = if chosen { Style::new().fg(accent()).bold() } else { key_style() };
             let show = crate::links::action(name, &format!("show/{}", job.id));
             lines.push(Line::from(vec![
-                Span::styled(mark, Style::new().fg(pink()).bold()),
+                Span::styled(mark, Style::new().fg(accent()).bold()),
                 Span::styled(format!("{} ", self.spinner()), dim()),
                 Span::styled(truncate(command, (area.width as usize).saturating_sub(30).max(10)), show),
                 Span::styled(format!(" ({}{})", format_duration(job.started.elapsed()), background), dim()),
@@ -5495,7 +5713,7 @@ impl App {
             hints.extend(key_hints(&[("enter", "sign in"), ("esc", "cancel")]));
         } else if self.input.starts_with('!') {
             // Shell mode, said as Claude Code says it, in the rules' color.
-            hints.push(Span::styled("! for shell mode", Style::new().fg(pink())));
+            hints.push(Span::styled("! for shell mode", Style::new().fg(accent())));
         } else if self.adopting() && self.input.is_empty() {
             hints.extend(key_hints(&[("enter", "make it a project"), ("esc", "just chat")]));
         } else if self.asking() && self.input.is_empty() {
@@ -5665,7 +5883,7 @@ impl App {
             // Its local copy: ● on disk, ↓ still to download; none for a
             // model only in the cloud.
             let icon = if downloading.is_some() {
-                Span::styled("↓ ", Style::new().fg(pink()))
+                Span::styled("↓ ", Style::new().fg(accent()))
             } else if !m.local {
                 Span::raw("  ")
             } else if m.downloaded {
@@ -5674,7 +5892,7 @@ impl App {
                 Span::styled("↓ ", dim())
             };
             let mut spans = vec![
-                Span::styled(if chosen { "› " } else { "  " }, Style::new().fg(pink()).bold()),
+                Span::styled(if chosen { "› " } else { "  " }, Style::new().fg(accent()).bold()),
                 icon,
                 Span::styled(pad(&name(m, label), name_w), look),
                 Span::styled(pad(size, size_w), look.remove_modifier(Modifier::BOLD)),
@@ -5691,7 +5909,7 @@ impl App {
                         }
                         _ => format!("downloading {}", self.spinner()),
                     },
-                    Style::new().fg(pink()),
+                    Style::new().fg(accent()),
                 ))
             } else if locked(m, signed_out) {
                 // Signed in but still locked: the plan, not the sign-in, is what's missing.
@@ -5843,14 +6061,14 @@ impl App {
             .map(|(i, s)| {
                 let chosen = i == selected;
                 let mut spans = vec![
-                    Span::styled(if chosen { "› " } else { "  " }, Style::new().fg(pink()).bold()),
+                    Span::styled(if chosen { "› " } else { "  " }, Style::new().fg(accent()).bold()),
                     Span::styled(
                         format!("{:<w$}", truncate(&s.name, name_width - 2), w = name_width),
-                        if chosen { Style::new().fg(pink()).bold() } else { Style::new() },
+                        if chosen { Style::new().fg(accent()).bold() } else { Style::new() },
                     ),
                 ];
                 let state = match s.state.as_str() {
-                    "provisioning" => Span::styled(format!("connecting {}", self.spinner()), Style::new().fg(pink())),
+                    "provisioning" => Span::styled(format!("connecting {}", self.spinner()), Style::new().fg(accent())),
                     "failed" => Span::styled("✗ failed", Style::new().fg(Color::Red)),
                     _ => Span::styled(
                         format!("✓ {} tool{}", s.tools, if s.tools == 1 { "" } else { "s" }),
@@ -5912,10 +6130,10 @@ impl App {
             .map(|(i, p)| {
                 let chosen = i == selected;
                 let mut spans = vec![
-                    Span::styled(if chosen { "› " } else { "  " }, Style::new().fg(pink()).bold()),
+                    Span::styled(if chosen { "› " } else { "  " }, Style::new().fg(accent()).bold()),
                     Span::styled(
                         format!("{:<w$}", truncate(&p.name, name_width - 2), w = name_width),
-                        if chosen { Style::new().fg(pink()).bold() } else { Style::new() },
+                        if chosen { Style::new().fg(accent()).bold() } else { Style::new() },
                     ),
                 ];
                 let state = match (current == Some(p.id.as_str()), p.system) {
@@ -5933,8 +6151,8 @@ impl App {
         for (i, label) in ["+ New project", "+ Import project"].into_iter().enumerate() {
             let chosen = selected == list.len() + i;
             lines.push(Line::from(vec![
-                Span::styled(if chosen { "› " } else { "  " }, Style::new().fg(pink()).bold()),
-                Span::styled(label, if chosen { Style::new().fg(pink()).bold() } else { dim() }),
+                Span::styled(if chosen { "› " } else { "  " }, Style::new().fg(accent()).bold()),
+                Span::styled(label, if chosen { Style::new().fg(accent()).bold() } else { dim() }),
             ]));
         }
         frame.render_widget(Paragraph::new(lines).block(block), area);
@@ -5985,7 +6203,7 @@ impl App {
                 } else if credits.low() {
                     Color::Yellow
                 } else {
-                    pink()
+                    accent()
                 };
                 head.push(Span::styled(progress::bar(fraction, USAGE_BAR), Style::new().fg(color)));
                 head.push(Span::styled(format!("  {} used", credits.percent()), key_style()));
@@ -6793,6 +7011,43 @@ fn command_count(commands: &[String]) -> usize {
     n
 }
 
+/// `n messages`, or `1 message`.
+fn messages(n: usize) -> String {
+    if n == 1 { "1 message".to_string() } else { format!("{} messages", n) }
+}
+
+/// A prompt quoted on one line, cut to a glance.
+fn quoted(prompt: &str) -> String {
+    const MAX: usize = 60;
+    let line = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= MAX {
+        return format!("“{}”", line);
+    }
+    format!("“{}…”", line.chars().take(MAX - 1).collect::<String>().trim_end())
+}
+
+/// What the user asked in a session, in a line: the first, which set it
+/// going, and the latest few, which say where it got to.
+fn asked_line(prompts: &[String]) -> Option<String> {
+    const LATEST: usize = 2;
+    let (first, rest) = prompts.split_first()?;
+    let mut said = vec![quoted(first)];
+    let skipped = rest.len().saturating_sub(LATEST);
+    if skipped > 0 {
+        said.push(format!("{} more", skipped));
+    }
+    said.extend(rest[skipped..].iter().map(|p| quoted(p)));
+    Some(format!("You asked {}", said.join(", then ")))
+}
+
+/// Whether a finished setup step stays in the conversation: one that
+/// downloaded something, or replaced an agent of another version. The rest
+/// (the agent started, the model loaded, the default project there) the
+/// welcome card shows.
+fn step_worth_noting(step: &StepRow) -> bool {
+    step.downloaded.is_some() || step.label.starts_with("Stop agent")
+}
+
 /// What a finished setup step did, said as a sentence: `Downloaded
 /// decision model sl-mini (769 MB)`, `Started the agent`. The port an
 /// agent took is left out: nothing to do with it.
@@ -6838,7 +7093,7 @@ fn setup_line(setup: &StepList) -> Line<'static> {
     if step.state == State::Failed {
         return Line::from(vec![Span::styled("✗ ", Style::new().fg(Color::Red)), Span::raw(step.label.clone())]);
     }
-    let mut spans = vec![Span::styled("■ ", Style::new().fg(pink())), Span::raw(step.label.clone())];
+    let mut spans = vec![Span::styled("■ ", Style::new().fg(accent())), Span::raw(step.label.clone())];
     if step.state == State::Active {
         match step.bytes {
             Some((done, total)) if total > 0 => spans.push(Span::styled(
@@ -7538,13 +7793,13 @@ fn dim() -> Style {
     Style::new().add_modifier(Modifier::DIM)
 }
 
-/// Smartloop brand pink (#e55d9c), in 24-bit color where the terminal
-/// supports it and the nearest 256-color shade elsewhere.
-fn pink() -> Color {
-    let truecolor = std::env::var("COLORTERM")
-        .map(|v| v.contains("truecolor") || v.contains("24bit"))
-        .unwrap_or(false);
-    if truecolor { Color::Rgb(229, 93, 156) } else { Color::Indexed(169) }
+/// The accent color: ANSI blue, so the terminal's theme picks its shade
+/// and it sits with the rest of the palette, light or dark. The DOCENT
+/// wordmark keeps to magenta, the slot nearest the brand's pink. Themes keep
+/// magenta pink or purple whatever their hue, but many put their own accent
+/// in the blue slot (Omarchy's Osaka Jade and Gruvbox, for two).
+fn accent() -> Color {
+    Color::Blue
 }
 
 /// `text` in lines at most `width` wide, broken between words; a word
@@ -7605,6 +7860,45 @@ fn truncate(label: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn exit(prompts: usize, resumed: bool) -> Exit {
+        Exit {
+            session: "cli-1-2".to_string(),
+            project: Some(("p-9".to_string(), "My App".to_string())),
+            prompts,
+            resumed,
+            remembered: true,
+        }
+    }
+
+    #[test]
+    fn exit_screen_gives_the_resume_command() {
+        let screen = exit_screen(&exit(3, false), Duration::from_secs(65), false);
+        assert!(screen.contains("■ Docent session ended · 1min 5s · 3 messages · project My App"));
+        assert!(screen.contains("  docent -s cli-1-2\n"));
+        // A session whose project isn't recorded names it as well.
+        let screen = exit_screen(&Exit { remembered: false, ..exit(3, false) }, Duration::from_secs(65), false);
+        assert!(screen.contains("  docent -p p-9 -s cli-1-2\n"));
+        assert!(screen.contains("Session ID: cli-1-2"));
+        assert!(!screen.contains('\x1b'));
+    }
+
+    #[test]
+    fn exit_screen_with_nothing_sent_has_nothing_to_resume() {
+        let screen = exit_screen(&exit(0, false), Duration::from_secs(4), false);
+        assert!(screen.contains("no conversation to resume"));
+        assert!(!screen.contains(" -s "));
+        // A resumed session has its history even with nothing sent now.
+        let screen = exit_screen(&exit(0, true), Duration::from_secs(4), false);
+        assert!(screen.contains("docent -s cli-1-2"));
+    }
+
+    #[test]
+    fn exit_screen_quotes_what_the_shell_would_split() {
+        assert_eq!(shell_word("cli-1-2"), "cli-1-2");
+        assert_eq!(shell_word("my project"), "'my project'");
+        assert_eq!(shell_word("it's"), "'it'\\''s'");
+    }
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -7634,7 +7928,10 @@ mod tests {
     }
 
     fn app() -> App {
-        App::new(Client::new(), None, None, Some("cli-test".to_string()))
+        let mut app = App::new(Client::new(), None, None, Some("cli-test".to_string()));
+        // A fixed id for the tests, not a session asked back.
+        app.resuming = false;
+        app
     }
 
     /// A run's report with nobody listening.
@@ -7772,7 +8069,7 @@ mod tests {
     }
 
     #[test]
-    fn the_prompt_rules_turn_pink_while_a_bang_command_is_typed() {
+    fn the_prompt_rules_turn_accent_while_a_bang_command_is_typed() {
         let rule_colors = |app: &App| {
             let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
             terminal.draw(|f| app.draw(f)).unwrap();
@@ -7781,10 +8078,10 @@ mod tests {
         };
         let mut app = app();
         app.phase = Phase::Ready;
-        assert!(rule_colors(&app).iter().all(|&c| c != pink()));
+        assert!(rule_colors(&app).iter().all(|&c| c != accent()));
         app.input = "!ls".into();
         let colors = rule_colors(&app);
-        assert!(colors.len() >= 2 && colors.iter().rev().take(2).all(|&c| c == pink()), "{:?}", colors);
+        assert!(colors.len() >= 2 && colors.iter().rev().take(2).all(|&c| c == accent()), "{:?}", colors);
         // As in Claude Code's shell mode: `!` leads the prompt in the `>`'s
         // place, not twice over, and the footer says what mode this is.
         let text = screen(&app, 40, 12);
@@ -10968,6 +11265,108 @@ mod tests {
     }
 
     #[test]
+    fn a_resumed_session_says_where_it_left_off() {
+        crate::sessions::write_history(
+            "cli-back",
+            &[
+                ("user", "add a --verbose flag"),
+                ("assistant", "Added it."),
+                ("user", "now document it"),
+                ("assistant", "Documented."),
+                ("user", "I ran `ls` in the shell; it exited with 0:\n```\nsrc\n```\n\ncommit it"),
+                ("assistant", "Committed as `abc123`."),
+            ],
+        );
+        let mut app = App::new(Client::new(), None, None, Some("cli-back".into()));
+        app.open_project(Some(("p-1".into(), "My App".into())));
+        let notices: Vec<&str> = app.entries.iter().filter_map(|e| if let Entry::Notice(n) = e { Some(n.as_str()) } else { None }).collect();
+        assert!(notices[0].starts_with("Welcome back: resuming your session from just now in My App · 6 messages"), "{:?}", notices);
+        assert_eq!(notices[1], "You asked “add a --verbose flag”, then “now document it”, then “commit it”");
+        assert!(app.entries.iter().any(|e| matches!(e, Entry::User(u) if u == "commit it")));
+        assert!(app.entries.iter().any(|e| matches!(e, Entry::Reply(r) if r.text == "Committed as `abc123`.")));
+        // Once: a project opened later isn't greeted again.
+        let before = app.entries.len();
+        app.open_project(Some(("p-1".into(), "My App".into())));
+        assert_eq!(app.entries.len(), before);
+    }
+
+    #[test]
+    fn a_fresh_session_points_back_to_the_last_one() {
+        crate::sessions::write_history("cli-last", &[("user", "fix the login bug"), ("assistant", "Fixed.")]);
+        crate::sessions::remember("cli-last", "p-2").unwrap();
+        let mut app = app();
+        app.open_project(Some(("p-2".into(), "Web".into())));
+        assert!(
+            app.entries.iter().any(|e| matches!(e, Entry::Notice(n) if n == "Last time here (just now, 2 messages): “fix the login bug”")),
+            "{}",
+            app.entries.len()
+        );
+    }
+
+    #[test]
+    fn asked_lines_keep_the_first_and_the_latest() {
+        let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(asked_line(&[]), None);
+        assert_eq!(asked_line(&p(&["a"])).unwrap(), "You asked “a”");
+        assert_eq!(asked_line(&p(&["a", "b", "c", "d", "e"])).unwrap(), "You asked “a”, then 2 more, then “d”, then “e”");
+        assert_eq!(quoted(&"word ".repeat(30)).chars().count(), 62);
+    }
+
+    #[test]
+    fn an_everyday_start_leaves_the_conversation_to_the_card() {
+        let mut app = app();
+        for event in [
+            StepEvent::Add("Start agent".into()),
+            StepEvent::Add("Load model".into()),
+            StepEvent::Done(0),
+            StepEvent::Note(1, "sl-mini".into()),
+        ] {
+            app.apply(AppEvent::Setup(event));
+        }
+        // The step it's at shows while it runs.
+        assert!(screen(&app, 100, 30).contains("■ Load model  sl-mini"));
+        app.apply(AppEvent::Setup(StepEvent::Done(1)));
+        app.apply(AppEvent::SetupDone(Ok(())));
+        assert!(!app.entries.iter().any(|e| matches!(e, Entry::Setup | Entry::Notice(_))), "{:?}", app.entries.len());
+        let text = screen(&app, 100, 30);
+        assert!(!text.contains("Started the agent") && !text.contains("Setup complete"), "{}", text);
+    }
+
+    #[test]
+    fn prose_keeps_to_the_slots_every_theme_sets() {
+        let lines = prose_lines("# Title\n\n## Part\n\n### Step\n\n#### Note\n\n- a `call()` here\n- [a link](https://example.com)\n\n> quoted", 60);
+        let colors: Vec<Color> = lines.iter().flat_map(|l| &l.spans).flat_map(|s| [s.style.fg, s.style.bg]).flatten().collect();
+        // Black, white and the grays and bright slots vary most between
+        // themes: Solarized makes them grays, its bright black the
+        // background itself, and a light theme's white vanishes.
+        let shaky = |c: &Color| {
+            matches!(
+                c,
+                Color::Black | Color::White | Color::Gray | Color::DarkGray | Color::Rgb(..) | Color::Indexed(_)
+                    | Color::LightRed | Color::LightGreen | Color::LightYellow | Color::LightBlue | Color::LightMagenta | Color::LightCyan
+            )
+        };
+        assert!(!colors.iter().any(shaky), "{:?}", colors);
+        let call = lines.iter().flat_map(|l| &l.spans).find(|s| s.content.contains("call()")).expect("inline code");
+        assert_eq!((call.style.fg, call.style.bg), (Some(Color::Cyan), None), "{:?}", call);
+    }
+
+    #[test]
+    fn code_takes_the_terminals_colors() {
+        let lines = code_lines("```rust\n// note\nfn main() { let x = \"hi\"; 42 }\n```", 60);
+        let colors: Vec<Color> = lines.iter().flat_map(|l| &l.spans).flat_map(|s| [s.style.fg, s.style.bg]).flatten().collect();
+        assert!(!colors.iter().any(|c| matches!(c, Color::Rgb(..))), "{:?}", colors);
+        let dim = lines.iter().flat_map(|l| &l.spans).find(|s| s.content.contains("note")).expect("the comment");
+        assert!(dim.style.add_modifier.contains(Modifier::DIM) && dim.style.fg == Some(Color::Reset), "the comment is dim text: {:?}", dim);
+        assert!(!colors.contains(&Color::DarkGray), "no gray slot, which can be the background: {:?}", colors);
+        assert!(colors.iter().any(|c| *c != Color::Reset), "it's highlighted: {:?}", colors);
+        assert_eq!(slot(Color::Rgb(0xbf, 0x61, 0x6a)), Color::Red);
+        assert_eq!(slot(Color::Rgb(0x8f, 0xa1, 0xb3)), Color::Blue);
+        assert_eq!(slot(Color::Rgb(0xc0, 0xc5, 0xce)), Color::Reset);
+        assert_eq!(slot(Color::Rgb(40, 200, 60)), Color::Green);
+    }
+
+    #[test]
     fn code_blocks_are_drawn_as_blocks() {
         let reply = Reply {
             text: "Go:\n\n```go\nfunc main() {\n\tfmt.Println(\"a long line that wraps\")\n}\n```\n\nThen `run`.".into(),
@@ -10979,17 +11378,17 @@ mod tests {
         assert_eq!(rows[0], "Go:");
         assert_eq!(rows[1], "");
         // Tabs expanded, rows cut at the width less the margins, each
-        // filled to it.
-        assert_eq!(rows[2], "  func main() {     ");
-        assert_eq!(rows[3], "      fmt.Println(  ");
-        assert_eq!(rows[4], "  \"a long line tha  ");
-        assert_eq!(rows[5], "  t wraps\")         ");
-        assert_eq!(rows[6], "  }                 ");
-        // A row of background closes the block.
-        assert_eq!(rows[7], "                    ");
-        assert!(rows[2..8].iter().all(|row| width(row) == 20), "{:?}", rows);
-        assert!(lines[2..8].iter().all(|l| l.spans.iter().all(|s| s.style.bg == Some(CODE_BG))), "{:?}", lines);
-        assert!(lines[2..8].iter().all(|l| l.spans.iter().all(|s| s.style.fg.is_some())), "{:?}", lines);
+        // behind a dim bar.
+        assert_eq!(rows[2], "┃ func main() {");
+        assert_eq!(rows[3], "┃     fmt.Println(");
+        assert_eq!(rows[4], "┃ \"a long line tha");
+        assert_eq!(rows[5], "┃ t wraps\")");
+        assert_eq!(rows[6], "┃ }");
+        // A blank row closes the block.
+        assert_eq!(rows[7], "");
+        assert!(rows[2..7].iter().all(|row| width(row) <= 18), "{:?}", rows);
+        assert!(lines[2..7].iter().all(|l| l.spans[0].style == dim()), "{:?}", lines);
+        assert!(lines[2..7].iter().all(|l| l.spans.iter().all(|s| !matches!(s.style.bg, Some(c) if c != Color::Reset))), "{:?}", lines);
         assert_eq!(rows[8], "");
         assert_eq!(rows[9], "Then run.");
         // A block still open while the reply streams is code to its end.
@@ -11055,9 +11454,9 @@ mod tests {
         let rows: Vec<String> = reply.body(40).iter().map(|l| l.to_string().trim_end().to_string()).collect();
         let at = |rows: &[String]| rows.iter().position(|r| r == "← main.rs  +1 −1").unwrap_or_else(|| panic!("{:?}", rows));
         let h = at(&rows);
-        // Each hunk under its header, the lines numbered in the old and
-        // the new file, as opencode shows an edit.
-        assert_eq!(rows[h + 1..h + 5], ["  @@ -1,2 +1,2 @@", "   1  1  fn main() {", "   2    -    old();", "      2 +    new();"]);
+        // Each line numbered once: where it is in the new file, or in the
+        // old for one taken out. The first hunk needs no header.
+        assert_eq!(rows[h + 1..h + 4], ["┃  1  fn main() {", "┃  2 -    old();", "┃  2 +    new();"]);
         assert!(!rows.iter().any(|r| r.contains("-}")), "{:?}", rows);
         // Closed: the whole change. A new file is all additions.
         reply.ended = None;
@@ -11066,9 +11465,9 @@ mod tests {
         reply.rendered_at.set(None);
         let rows: Vec<String> = reply.body(40).iter().map(|l| l.to_string().trim_end().to_string()).collect();
         let h = at(&rows);
-        assert_eq!(rows[h + 2..h + 6], ["   1  1  fn main() {", "   2    -    old();", "      2 +    new();", "   3  3  }"]);
+        assert_eq!(rows[h + 1..h + 5], ["┃  1  fn main() {", "┃  2 -    old();", "┃  2 +    new();", "┃  3  }"]);
         assert!(rows.contains(&"# lib.rs  +1".to_string()), "{:?}", rows);
-        assert!(rows.contains(&"   1 +pub fn l() {}".to_string()), "{:?}", rows);
+        assert!(rows.contains(&"┃  1 +pub fn l() {}".to_string()), "{:?}", rows);
         // Written since, the change still reads against the file as it was.
         std::fs::write(dir.path().join("main.rs"), "fn main() {\n    new();\n}\n").unwrap();
         reply.text.push(' ');
@@ -11083,7 +11482,7 @@ mod tests {
         reply.rendered_at.set(None);
         let rows: Vec<String> = reply.body(40).iter().map(|l| l.to_string().trim_end().to_string()).collect();
         assert!(rows.contains(&"← big.rs · less than the file, so not written over it".to_string()), "{:?}", rows);
-        assert!(rows.contains(&"  line 1".to_string()) && !rows.iter().any(|r| r.contains("-line")), "{:?}", rows);
+        assert!(rows.contains(&"┃ line 1".to_string()) && !rows.iter().any(|r| r.contains("-line")), "{:?}", rows);
         // Shown the file whole, the agent's shorter one is all of it.
         reply.whole = vec!["big.rs".into()];
         reply.text.push_str("\nDone.");
@@ -11093,7 +11492,7 @@ mod tests {
         // Without a folder, a reply's code shows as it is.
         let plain = Reply { text: "`main.rs`\n```rust\nfn main() {}\n```".into(), ..Default::default() };
         let rows: Vec<String> = plain.body(40).iter().map(|l| l.to_string().trim_end().to_string()).collect();
-        assert!(rows.contains(&"  fn main() {}".to_string()), "{:?}", rows);
+        assert!(rows.contains(&"┃ fn main() {}".to_string()), "{:?}", rows);
     }
 
     #[test]
@@ -11194,7 +11593,7 @@ mod tests {
                 "  - one step",
                 "  - two",
                 "",
-                "    fn main() {}",
+                "  ┃ fn main() {}",
                 "",
                 "",
                 "  ┌───┬───┐",
