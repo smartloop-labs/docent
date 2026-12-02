@@ -7,7 +7,7 @@
     { "path": "src/cli.rs", "change": "created", "added": 40, "removed": 0 }
   ],
   "commands": [
-    { "command": "cargo build", "exit_code": 0, "output": "Finished" },
+    { "command": "cargo build", "exit_code": 0, "output": "" },
     { "command": "cargo run", "exit_code": null, "output": "" }
   ],
   "checks": [
