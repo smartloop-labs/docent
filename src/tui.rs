@@ -3111,14 +3111,17 @@ impl App {
         match event {
             AppEvent::Setup(StepEvent::Warn(text)) => self.entries.push(Entry::Warning(text)),
             AppEvent::Setup(event) => {
-                // A step that finishes stays in the conversation as a notice,
-                // like any other, e.g. `■ Embeddings  417 MB`.
+                // A step that did real work stays in the conversation as a
+                // notice, like any other, e.g. `■ Downloaded embeddings
+                // (417 MB)`. Starting the agent, loading the model and the
+                // like only show while they run: the card says where they
+                // ended up.
                 let finished = match event {
                     StepEvent::Done(i) => self.setup.steps.get(i).is_some_and(|s| s.state != State::Done).then_some(i),
                     _ => None,
                 };
                 self.setup.apply(event);
-                if let Some(i) = finished {
+                if let Some(i) = finished.filter(|&i| step_worth_noting(&self.setup.steps[i])) {
                     let text = step_notice(&self.setup.steps[i]);
                     self.entries.retain(|e| !matches!(e, Entry::Setup));
                     self.entries.push(Entry::Notice(text));
@@ -3131,7 +3134,10 @@ impl App {
             AppEvent::SetupDone(Ok(())) => {
                 self.setup.finish();
                 self.entries.retain(|e| !matches!(e, Entry::Setup));
-                if let Some(took) = self.setup.took.filter(|_| !self.setup.steps.is_empty()) {
+                // Timed only after work worth noting, a first install's
+                // downloads say; an everyday start just shows the card.
+                if let Some(took) = self.setup.took.filter(|_| self.setup.steps.iter().any(step_worth_noting)) {
+
                     self.entries.push(Entry::Notice(format!("Setup complete in {}", format_duration(took))));
                 }
                 self.phase = Phase::Connecting;
@@ -6853,6 +6859,14 @@ fn command_count(commands: &[String]) -> usize {
         }
     }
     n
+}
+
+/// Whether a finished setup step stays in the conversation: one that
+/// downloaded something, or replaced an agent of another version. The rest
+/// (the agent started, the model loaded, the default project there) the
+/// welcome card shows.
+fn step_worth_noting(step: &StepRow) -> bool {
+    step.downloaded.is_some() || step.label.starts_with("Stop agent")
 }
 
 /// What a finished setup step did, said as a sentence: `Downloaded
@@ -11027,6 +11041,26 @@ mod tests {
         assert!(!app.entries.iter().any(|e| matches!(e, Entry::Setup)));
         assert!(app.entries.iter().any(|e| matches!(e, Entry::Notice(n) if n == "Downloaded embeddings (417 MB)")));
         assert!(app.entries.iter().any(|e| matches!(e, Entry::Notice(n) if n.starts_with("Setup complete in "))));
+    }
+
+    #[test]
+    fn an_everyday_start_leaves_the_conversation_to_the_card() {
+        let mut app = app();
+        for event in [
+            StepEvent::Add("Start agent".into()),
+            StepEvent::Add("Load model".into()),
+            StepEvent::Done(0),
+            StepEvent::Note(1, "sl-mini".into()),
+        ] {
+            app.apply(AppEvent::Setup(event));
+        }
+        // The step it's at shows while it runs.
+        assert!(screen(&app, 100, 30).contains("■ Load model  sl-mini"));
+        app.apply(AppEvent::Setup(StepEvent::Done(1)));
+        app.apply(AppEvent::SetupDone(Ok(())));
+        assert!(!app.entries.iter().any(|e| matches!(e, Entry::Setup | Entry::Notice(_))), "{:?}", app.entries.len());
+        let text = screen(&app, 100, 30);
+        assert!(!text.contains("Started the agent") && !text.contains("Setup complete"), "{}", text);
     }
 
     #[test]
