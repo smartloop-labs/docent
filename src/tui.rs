@@ -68,9 +68,13 @@ const USAGE_BAR: usize = 30;
 /// A bar turning in brackets.
 const SPINNER: [&str; 4] = ["[-]", "[\\]", "[|]", "[/]"];
 
-/// Run the app until the user quits, then print the session id so the
-/// conversation can be resumed with `--session`.
+/// Run the app until the user quits, then print how the session went and
+/// the command that resumes it with `--session`.
 pub fn run(client: &Client, prompt: Option<String>, project: Option<String>, session: Option<String>) {
+    let started = Instant::now();
+    let asked = session.clone();
+    // A session resumed goes back to its own project, unless one's asked for.
+    let project = project.or_else(|| session.as_deref().and_then(crate::sessions::project_of));
     let runtime = tokio::runtime::Runtime::new()
         .unwrap_or_else(|e| crate::fail(format!("Failed to start async runtime: {}", e)));
     let mut terminal = ratatui::init();
@@ -120,9 +124,75 @@ pub fn run(client: &Client, prompt: Option<String>, project: Option<String>, ses
         eprintln!("Stopped the agent this session started");
     }
     match result {
-        Ok(session) => eprintln!("session: {}", session),
+        Ok(mut exit) => {
+            exit.resumed = asked.as_deref() == Some(exit.session.as_str());
+            // `-s` alone finds the project again once it's recorded.
+            exit.remembered = exit
+                .project
+                .as_ref()
+                .is_some_and(|(id, _)| crate::sessions::project_of(&exit.session).as_deref() == Some(id.as_str()));
+            let color = std::io::IsTerminal::is_terminal(&std::io::stderr());
+            eprint!("{}", exit_screen(&exit, started.elapsed(), color));
+        }
         Err(e) => crate::fail(e),
     }
+}
+
+/// How the chat ended, for the screen printed once the terminal is back.
+struct Exit {
+    session: String,
+    /// The project chatted in, `(id, name)`, if one was opened.
+    project: Option<(String, String)>,
+    /// Messages sent in this session since it began or was last cleared.
+    prompts: usize,
+    /// Whether the session is the one asked for with `--session`, so it
+    /// has history from before even with nothing sent this time.
+    resumed: bool,
+    /// Whether the session's project is recorded, so `--session` alone
+    /// reopens it there; otherwise the command names the project too.
+    remembered: bool,
+}
+
+/// What's printed on quitting: how long the chat ran and what it did, and
+/// the command that picks the conversation up again, or that there's
+/// nothing to pick up. Colors are palette slots, like the rest of docent.
+fn exit_screen(exit: &Exit, elapsed: Duration, color: bool) -> String {
+    let paint = |code: &str, text: &str| {
+        if color { format!("\x1b[{}m{}\x1b[0m", code, text) } else { text.to_string() }
+    };
+    let dim = |text: &str| paint("2", text);
+    let mut facts = vec![crate::progress::format_duration(elapsed)];
+    match exit.prompts {
+        0 => {}
+        1 => facts.push("1 message".to_string()),
+        n => facts.push(format!("{} messages", n)),
+    }
+    if let Some((_, name)) = &exit.project {
+        facts.push(format!("project {}", name));
+    }
+    let mut out = String::from("\n");
+    out.push_str(&format!("{} {}\n\n", paint("35", "■ Docent session ended"), dim(&format!("· {}", facts.join(" · ")))));
+    if exit.prompts == 0 && !exit.resumed {
+        out.push_str(&format!("{}\n\n", dim("Nothing was sent, so there's no conversation to resume.")));
+        return out;
+    }
+    let mut command = String::from("docent");
+    if let Some((id, _)) = exit.project.as_ref().filter(|_| !exit.remembered) {
+        command.push_str(&format!(" -p {}", shell_word(id)));
+    }
+    command.push_str(&format!(" -s {}", shell_word(&exit.session)));
+    out.push_str(&format!("{}\n", dim("Pick up this conversation where it left off:")));
+    out.push_str(&format!("  {}\n\n", paint("1", &command)));
+    out.push_str(&format!("{} {}\n", dim("Session ID:"), exit.session));
+    out.push_str(&format!("{}\n\n", dim("Keep it to come back later; a plain `docent` starts a fresh session.")));
+    out
+}
+
+/// `word`, quoted for a POSIX shell when it holds more than plain
+/// characters, so the resume command pastes as it is.
+fn shell_word(word: &str) -> String {
+    let plain = !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/@+=".contains(c));
+    if plain { word.to_string() } else { format!("'{}'", word.replace('\'', "'\\''")) }
 }
 
 /// What background work reports to the app.
@@ -1773,12 +1843,22 @@ struct App {
     models_checked: bool,
     /// This month's credits, read with `search`.
     credits: Option<CreditUsage>,
+    /// The session and project last recorded together, so each pair is
+    /// written once.
+    remembered: Option<(String, String)>,
+    /// The session was asked for with `--session`: the welcome says where
+    /// it left off.
+    resuming: bool,
+    /// Whether the welcome back, or the pointer to the last session, was
+    /// given: once, for the project first opened.
+    greeted: bool,
     quit: bool,
 }
 
 impl App {
     fn new(client: Client, prompt: Option<String>, project: Option<String>, session: Option<String>) -> Self {
         let (tx, rx) = unbounded_channel();
+        let resuming = session.is_some();
         App {
             client,
             tx,
@@ -1858,13 +1938,16 @@ impl App {
             update: None,
             models_checked: false,
             credits: None,
+            remembered: None,
+            resuming,
+            greeted: false,
             quit: false,
         }
     }
 
-    /// The event loop. Returns the session id, or an error that should
+    /// The event loop. Returns how the chat ended, or an error that should
     /// print once the terminal is restored.
-    async fn run(mut self, terminal: &mut DefaultTerminal) -> Result<String, String> {
+    async fn run(mut self, terminal: &mut DefaultTerminal) -> Result<Exit, String> {
         self.start_setup();
         let mut keys = EventStream::new();
         let mut tick = tokio::time::interval(TICK);
@@ -1904,7 +1987,8 @@ impl App {
         // Nothing started here outlives it: a dev server left behind would
         // hold its port, unseen.
         self.stop_jobs(|_| true);
-        Ok(self.session)
+        let prompts = self.entries.iter().filter(|e| matches!(e, Entry::User(_))).count();
+        Ok(Exit { session: self.session, project: self.project, prompts, resumed: false, remembered: false })
     }
 
     // ----- background work -------------------------------------------------
@@ -2255,6 +2339,14 @@ impl App {
         // Made per turn: the agent picks its port once it's up, and a new
         // one each time it restarts.
         let chat = chat::openai_client(crate::api_url());
+        // Recorded on its first turn, so `--session` alone finds the
+        // project again.
+        if self.remembered.as_ref() != Some(&(self.session.clone(), project.clone())) {
+            if let Err(e) = crate::sessions::remember(&self.session, &project) {
+                self.entries.push(Entry::Warning(format!("Couldn't record this session's project: {}", e)));
+            }
+            self.remembered = Some((self.session.clone(), project.clone()));
+        }
         let (tx, session, client) = (self.tx.clone(), self.session.clone(), self.client.clone());
         let (files_dir, whole) = (sent.files_dir.clone(), sent.whole.clone());
         let task = tokio::spawn(async move {
@@ -3137,7 +3229,6 @@ impl App {
                 // Timed only after work worth noting, a first install's
                 // downloads say; an everyday start just shows the card.
                 if let Some(took) = self.setup.took.filter(|_| self.setup.steps.iter().any(step_worth_noting)) {
-
                     self.entries.push(Entry::Notice(format!("Setup complete in {}", format_duration(took))));
                 }
                 self.phase = Phase::Connecting;
@@ -3456,6 +3547,7 @@ impl App {
                 self.load_skills();
                 self.load_connections();
                 self.load_account();
+                self.greet();
                 if let Some(prompt) = self.pending_prompt.take() {
                     let making = self.making(&prompt);
                     self.send_turn(prompt.clone(), prompt, Vec::new(), making);
@@ -3463,6 +3555,64 @@ impl App {
             }
             None => self.entries.push(Entry::Error("No projects found; create one with /project new <name>".to_string())),
         }
+    }
+
+    /// What happened last, said once the first project opens: a session
+    /// resumed gets where it left off, what was asked in it and its last
+    /// exchange; a fresh one, what the project's last session was about.
+    fn greet(&mut self) {
+        if std::mem::replace(&mut self.greeted, true) {
+            return;
+        }
+        let now = std::time::SystemTime::now();
+        if self.resuming {
+            let Some(history) = crate::sessions::history(&self.session) else {
+                if crate::is_local() {
+                    self.entries.push(Entry::Warning(format!(
+                        "No earlier messages found for session {}; it starts from here",
+                        self.session
+                    )));
+                }
+                return;
+            };
+            let prompts = history.prompts();
+            let project = self.project.as_ref().map(|(_, name)| format!(" in {}", name)).unwrap_or_default();
+            self.entries.push(Entry::Notice(format!(
+                "Welcome back: resuming your session from {}{} · {}",
+                crate::sessions::ago(history.modified, now),
+                project,
+                messages(history.messages.len())
+            )));
+            if let Some(asked) = asked_line(&prompts) {
+                self.entries.push(Entry::Notice(asked));
+            }
+            // The last exchange, as it was: the prompt, if the last message
+            // the user sent was theirs, and the reply that ended it.
+            let last_user = history.messages.iter().rev().find(|m| m.user);
+            if let Some(prompt) = last_user.and_then(|m| crate::sessions::own_prompt(&m.content)) {
+                self.entries.push(Entry::User(prompt));
+            }
+            if let Some(reply) = history.last_reply() {
+                self.entries.push(Entry::Reply(Reply { text: reply.to_string(), ..Default::default() }));
+            }
+            self.entries.push(Entry::Notice("Pick up where it left off: the agent has the whole conversation".to_string()));
+            return;
+        }
+        let Some((id, _)) = self.project.as_ref() else { return };
+        let Some((last, _)) = crate::sessions::latest_in(id, &self.session) else { return };
+        let Some(history) = crate::sessions::history(&last) else { return };
+        let modified = history.modified;
+        // Only one still fresh: a week on, it's not "last time" any more.
+        if now.duration_since(modified).is_ok_and(|d| d > Duration::from_secs(7 * 86400)) {
+            return;
+        }
+        let Some(prompt) = history.prompts().pop() else { return };
+        self.entries.push(Entry::Notice(format!(
+            "Last time here ({}, {}): {}",
+            crate::sessions::ago(modified, now),
+            messages(history.messages.len()),
+            quoted(&prompt)
+        )));
     }
 
     /// The folder asked about, answered: `make` gives it a project of its
@@ -6861,6 +7011,35 @@ fn command_count(commands: &[String]) -> usize {
     n
 }
 
+/// `n messages`, or `1 message`.
+fn messages(n: usize) -> String {
+    if n == 1 { "1 message".to_string() } else { format!("{} messages", n) }
+}
+
+/// A prompt quoted on one line, cut to a glance.
+fn quoted(prompt: &str) -> String {
+    const MAX: usize = 60;
+    let line = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= MAX {
+        return format!("“{}”", line);
+    }
+    format!("“{}…”", line.chars().take(MAX - 1).collect::<String>().trim_end())
+}
+
+/// What the user asked in a session, in a line: the first, which set it
+/// going, and the latest few, which say where it got to.
+fn asked_line(prompts: &[String]) -> Option<String> {
+    const LATEST: usize = 2;
+    let (first, rest) = prompts.split_first()?;
+    let mut said = vec![quoted(first)];
+    let skipped = rest.len().saturating_sub(LATEST);
+    if skipped > 0 {
+        said.push(format!("{} more", skipped));
+    }
+    said.extend(rest[skipped..].iter().map(|p| quoted(p)));
+    Some(format!("You asked {}", said.join(", then ")))
+}
+
 /// Whether a finished setup step stays in the conversation: one that
 /// downloaded something, or replaced an agent of another version. The rest
 /// (the agent started, the model loaded, the default project there) the
@@ -7681,6 +7860,45 @@ fn truncate(label: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn exit(prompts: usize, resumed: bool) -> Exit {
+        Exit {
+            session: "cli-1-2".to_string(),
+            project: Some(("p-9".to_string(), "My App".to_string())),
+            prompts,
+            resumed,
+            remembered: true,
+        }
+    }
+
+    #[test]
+    fn exit_screen_gives_the_resume_command() {
+        let screen = exit_screen(&exit(3, false), Duration::from_secs(65), false);
+        assert!(screen.contains("■ Docent session ended · 1min 5s · 3 messages · project My App"));
+        assert!(screen.contains("  docent -s cli-1-2\n"));
+        // A session whose project isn't recorded names it as well.
+        let screen = exit_screen(&Exit { remembered: false, ..exit(3, false) }, Duration::from_secs(65), false);
+        assert!(screen.contains("  docent -p p-9 -s cli-1-2\n"));
+        assert!(screen.contains("Session ID: cli-1-2"));
+        assert!(!screen.contains('\x1b'));
+    }
+
+    #[test]
+    fn exit_screen_with_nothing_sent_has_nothing_to_resume() {
+        let screen = exit_screen(&exit(0, false), Duration::from_secs(4), false);
+        assert!(screen.contains("no conversation to resume"));
+        assert!(!screen.contains(" -s "));
+        // A resumed session has its history even with nothing sent now.
+        let screen = exit_screen(&exit(0, true), Duration::from_secs(4), false);
+        assert!(screen.contains("docent -s cli-1-2"));
+    }
+
+    #[test]
+    fn exit_screen_quotes_what_the_shell_would_split() {
+        assert_eq!(shell_word("cli-1-2"), "cli-1-2");
+        assert_eq!(shell_word("my project"), "'my project'");
+        assert_eq!(shell_word("it's"), "'it'\\''s'");
+    }
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -7710,7 +7928,10 @@ mod tests {
     }
 
     fn app() -> App {
-        App::new(Client::new(), None, None, Some("cli-test".to_string()))
+        let mut app = App::new(Client::new(), None, None, Some("cli-test".to_string()));
+        // A fixed id for the tests, not a session asked back.
+        app.resuming = false;
+        app
     }
 
     /// A run's report with nobody listening.
@@ -11041,6 +11262,54 @@ mod tests {
         assert!(!app.entries.iter().any(|e| matches!(e, Entry::Setup)));
         assert!(app.entries.iter().any(|e| matches!(e, Entry::Notice(n) if n == "Downloaded embeddings (417 MB)")));
         assert!(app.entries.iter().any(|e| matches!(e, Entry::Notice(n) if n.starts_with("Setup complete in "))));
+    }
+
+    #[test]
+    fn a_resumed_session_says_where_it_left_off() {
+        crate::sessions::write_history(
+            "cli-back",
+            &[
+                ("user", "add a --verbose flag"),
+                ("assistant", "Added it."),
+                ("user", "now document it"),
+                ("assistant", "Documented."),
+                ("user", "I ran `ls` in the shell; it exited with 0:\n```\nsrc\n```\n\ncommit it"),
+                ("assistant", "Committed as `abc123`."),
+            ],
+        );
+        let mut app = App::new(Client::new(), None, None, Some("cli-back".into()));
+        app.open_project(Some(("p-1".into(), "My App".into())));
+        let notices: Vec<&str> = app.entries.iter().filter_map(|e| if let Entry::Notice(n) = e { Some(n.as_str()) } else { None }).collect();
+        assert!(notices[0].starts_with("Welcome back: resuming your session from just now in My App · 6 messages"), "{:?}", notices);
+        assert_eq!(notices[1], "You asked “add a --verbose flag”, then “now document it”, then “commit it”");
+        assert!(app.entries.iter().any(|e| matches!(e, Entry::User(u) if u == "commit it")));
+        assert!(app.entries.iter().any(|e| matches!(e, Entry::Reply(r) if r.text == "Committed as `abc123`.")));
+        // Once: a project opened later isn't greeted again.
+        let before = app.entries.len();
+        app.open_project(Some(("p-1".into(), "My App".into())));
+        assert_eq!(app.entries.len(), before);
+    }
+
+    #[test]
+    fn a_fresh_session_points_back_to_the_last_one() {
+        crate::sessions::write_history("cli-last", &[("user", "fix the login bug"), ("assistant", "Fixed.")]);
+        crate::sessions::remember("cli-last", "p-2").unwrap();
+        let mut app = app();
+        app.open_project(Some(("p-2".into(), "Web".into())));
+        assert!(
+            app.entries.iter().any(|e| matches!(e, Entry::Notice(n) if n == "Last time here (just now, 2 messages): “fix the login bug”")),
+            "{}",
+            app.entries.len()
+        );
+    }
+
+    #[test]
+    fn asked_lines_keep_the_first_and_the_latest() {
+        let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(asked_line(&[]), None);
+        assert_eq!(asked_line(&p(&["a"])).unwrap(), "You asked “a”");
+        assert_eq!(asked_line(&p(&["a", "b", "c", "d", "e"])).unwrap(), "You asked “a”, then 2 more, then “d”, then “e”");
+        assert_eq!(quoted(&"word ".repeat(30)).chars().count(), 62);
     }
 
     #[test]
