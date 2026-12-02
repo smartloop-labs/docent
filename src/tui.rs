@@ -962,11 +962,11 @@ fn prose_lines(markdown: &str, width: u16) -> Vec<Line<'static>> {
     lines
 }
 
-/// Base16 Ocean Dark, the theme tui-markdown highlights code in: its
-/// background and plain text. Behind every code line, the colours read
-/// the same on a light terminal as on a dark one, and a block shows as one.
-const CODE_BG: Color = Color::Rgb(43, 48, 59);
-const CODE_FG: Color = Color::Rgb(192, 197, 206);
+/// A code block's background and plain text: the terminal's own, so code
+/// reads in the theme it's shown in, light or dark, as the prose does.
+/// Its syntax colors become the theme's too (`slot`).
+const CODE_BG: Color = Color::Reset;
+const CODE_FG: Color = Color::Reset;
 /// Columns a tab in code takes it to.
 const CODE_TAB: usize = 4;
 /// Columns of background either side of the code in a block.
@@ -994,26 +994,69 @@ fn code_lines(markdown: &str, width: u16) -> Vec<Line<'static>> {
                     column += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
                 }
             }
-            let mut style = span.style.bg(CODE_BG);
-            if style.fg.is_none() {
-                style = style.fg(CODE_FG);
+            let mut style = span.style.bg(CODE_BG).fg(span.style.fg.map_or(CODE_FG, slot));
+            if span.style.fg == Some(CODE_COMMENT) {
+                style = style.add_modifier(Modifier::DIM);
             }
             spans.push(Span::styled(text, style));
         }
-        rows.push((spans, CODE_BG));
+        rows.push((spans, dim()));
     }
     block_lines(rows, width)
 }
 
-/// Background of a line put in by a change, and of one taken out.
-const ADDED_BG: Color = Color::Rgb(31, 58, 43);
-const REMOVED_BG: Color = Color::Rgb(69, 37, 41);
+/// Base16 Ocean Dark's comment color: drawn as dim plain text, as the rest
+/// of Docent's faint text is. Its gray slot can't be trusted: Solarized
+/// Dark makes bright black the background itself.
+const CODE_COMMENT: Color = Color::Rgb(0x65, 0x73, 0x7e);
+
+/// The terminal slot for a color tui-markdown highlights code in, from
+/// Base16 Ocean Dark: its plain text and comments the terminal's,
+/// and each accent the slot nearest its hue, so the terminal's theme picks
+/// every shade. Named colors pass through.
+fn slot(color: Color) -> Color {
+    let Color::Rgb(r, g, b) = color else { return color };
+    match (r, g, b) {
+        (0xbf, 0x61, 0x6a) | (0xab, 0x79, 0x67) => return Color::Red,
+        (0xd0, 0x87, 0x70) | (0xeb, 0xcb, 0x8b) => return Color::Yellow,
+        (0xa3, 0xbe, 0x8c) => return Color::Green,
+        (0x96, 0xb5, 0xb4) => return Color::Cyan,
+        (0x8f, 0xa1, 0xb3) => return Color::Blue,
+        (0xb4, 0x8e, 0xad) => return Color::Magenta,
+        _ => {}
+    }
+    let (max, min) = (r.max(g).max(b) as f32, r.min(g).min(b) as f32);
+    if max == 0.0 || (max - min) / max < 0.25 {
+        return CODE_FG;
+    }
+    let (r, g, b) = (r as f32, g as f32, b as f32);
+    let hue = if max == r {
+        (60.0 * (g - b) / (max - min)).rem_euclid(360.0)
+    } else if max == g {
+        60.0 * (b - r) / (max - min) + 120.0
+    } else {
+        60.0 * (r - g) / (max - min) + 240.0
+    };
+    match hue as u32 {
+        0..12 | 330.. => Color::Red,
+        12..70 => Color::Yellow,
+        70..160 => Color::Green,
+        160..200 => Color::Cyan,
+        200..260 => Color::Blue,
+        _ => Color::Magenta,
+    }
+}
+
+/// Background of a line put in by a change, and of one taken out: the
+/// terminal's, with the line's text in the theme's green or red instead.
+const ADDED_BG: Color = Color::Reset;
+const REMOVED_BG: Color = Color::Reset;
 
 /// A file's change laid out as a block, the way opencode shows an edit:
 /// a line naming the file with what the change adds and removes, then
-/// each hunk under its `@@` header, every line numbered in the old and
-/// the new file, those put in on a green background and those taken out
-/// on a red one, with their sign ahead of them.
+/// its hunks, a dim `⋯` between them, each line numbered once (where it
+/// is in the new file, or in the old for one taken out), those put in
+/// green and those taken out red, with their sign ahead of them.
 fn diff_lines(diff: &files::Diff, width: u16) -> Vec<Line<'static>> {
     use files::DiffLine;
     let mut head = vec![
@@ -1025,8 +1068,7 @@ fn diff_lines(diff: &files::Diff, width: u16) -> Vec<Line<'static>> {
         head.push(Span::styled(format!(" −{}", diff.removed), Style::new().fg(Color::Red)));
     }
     let mut lines = vec![Line::from(head)];
-    // The gutter holds the old and the new line number, as wide as the
-    // largest; a new file's lines have only the new one.
+    // The gutter holds one line number, as wide as the largest.
     let largest = diff.lines.iter().map(|l| match l {
         DiffLine::Keep(o, n, _) => (*o).max(*n),
         DiffLine::Add(n, _) => *n,
@@ -1034,73 +1076,73 @@ fn diff_lines(diff: &files::Diff, width: u16) -> Vec<Line<'static>> {
         _ => 0,
     }).max().unwrap_or(0);
     let digits = largest.to_string().len().max(2);
-    let number = |n: Option<usize>| match n {
-        Some(n) => format!("{:>digits$}", n),
-        None => " ".repeat(digits),
+    let gutter = |n: usize, bg: Color| {
+        Span::styled(format!("{:>digits$} ", n), Style::new().fg(CODE_FG).bg(bg).add_modifier(Modifier::DIM))
     };
-    let gutter = |old: Option<usize>, new: Option<usize>, bg: Color| {
-        let text = if diff.created { format!("{} ", number(new)) } else { format!("{} {} ", number(old), number(new)) };
-        Span::styled(text, Style::new().fg(CODE_FG).bg(bg).add_modifier(Modifier::DIM))
-    };
-    let code = |text: &str, bg: Color| Span::styled(expand_tabs(text, CODE_TAB), Style::new().fg(CODE_FG).bg(bg));
-    let rows: Vec<(Vec<Span<'static>>, Color)> = diff
+    let mut hunks = 0;
+    let code = |text: &str, fg: Color, bg: Color| Span::styled(expand_tabs(text, CODE_TAB), Style::new().fg(fg).bg(bg));
+    let rows: Vec<(Vec<Span<'static>>, Style)> = diff
         .lines
         .iter()
-        .map(|line| match line {
-            DiffLine::Hunk { old, new } => {
-                let header = format!("@@ -{},{} +{},{} @@", old.0, old.1, new.0, new.1);
-                (vec![Span::styled(header, Style::new().fg(CODE_FG).bg(CODE_BG).add_modifier(Modifier::DIM))], CODE_BG)
+        .filter_map(|line| Some(match line {
+            DiffLine::Hunk { .. } => {
+                hunks += 1;
+                if hunks == 1 {
+                    return None;
+                }
+                (vec![Span::styled(format!("{:>digits$}", "⋯"), Style::new().fg(CODE_FG).bg(CODE_BG).add_modifier(Modifier::DIM))], dim())
             }
-            DiffLine::Keep(old, new, text) => {
-                (vec![gutter(Some(*old), Some(*new), CODE_BG), Span::styled(" ", Style::new().bg(CODE_BG)), code(text, CODE_BG)], CODE_BG)
+            DiffLine::Keep(_, new, text) => {
+                (vec![gutter(*new, CODE_BG), Span::styled(" ", Style::new().bg(CODE_BG)), code(text, CODE_FG, CODE_BG)], dim())
             }
             DiffLine::Add(new, text) => (
                 vec![
-                    gutter(None, Some(*new), ADDED_BG),
+                    gutter(*new, ADDED_BG),
                     Span::styled("+", Style::new().fg(Color::Green).bg(ADDED_BG)),
-                    code(text, ADDED_BG),
+                    code(text, Color::Green, ADDED_BG),
                 ],
-                ADDED_BG,
+                Style::new().fg(Color::Green),
             ),
             DiffLine::Remove(old, text) => (
                 vec![
-                    gutter(Some(*old), None, REMOVED_BG),
+                    gutter(*old, REMOVED_BG),
                     Span::styled("-", Style::new().fg(Color::Red).bg(REMOVED_BG)),
-                    code(text, REMOVED_BG),
+                    code(text, Color::Red, REMOVED_BG),
                 ],
-                REMOVED_BG,
+                Style::new().fg(Color::Red),
             ),
             DiffLine::Fold(n) => (
                 vec![Span::styled(format!("… {} more lines", n), Style::new().fg(CODE_FG).bg(CODE_BG).add_modifier(Modifier::DIM))],
-                CODE_BG,
+                dim(),
             ),
-        })
+        }))
         .collect();
     lines.extend(block_lines(rows, width));
     lines
 }
 
-/// Rows of spans laid out as a block: each split into rows of `width`
-/// rather than wrapped as prose, each row filled with its background to
-/// the width, with `CODE_PAD` columns of background either side and a row
-/// of it below.
-fn block_lines(rows: Vec<(Vec<Span<'static>>, Color)>, width: u16) -> Vec<Line<'static>> {
+/// Rows of spans laid out as a block: each split
+/// into rows of `width` rather than wrapped as prose, behind a `┃` bar in
+/// its row's style (dim for code, green or red for a changed line), the
+/// bar and a space taking `CODE_PAD` columns, and a blank row below. Only
+/// terminal slots: no background, so the block reads in any theme.
+fn block_lines(rows: Vec<(Vec<Span<'static>>, Style)>, width: u16) -> Vec<Line<'static>> {
     let pad = if width as usize > 2 * CODE_PAD { CODE_PAD } else { 0 };
     let width = (width as usize).saturating_sub(2 * pad);
     let mut out = Vec::new();
-    for (spans, bg) in rows {
+    for (spans, bar) in rows {
         if width == 0 {
             out.push(Line::from(spans));
             continue;
         }
-        let (mut row, mut used): (Vec<Span<'static>>, usize) = (margin(pad, bg), 0);
+        let (mut row, mut used): (Vec<Span<'static>>, usize) = (margin(pad, bar), 0);
         for span in spans {
             let mut piece = String::new();
             for c in span.content.chars() {
                 let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
                 if used + w > width && used > 0 {
                     row.push(Span::styled(std::mem::take(&mut piece), span.style));
-                    out.push(filled(std::mem::replace(&mut row, margin(pad, bg)), used, width + pad, bg));
+                    out.push(Line::from(std::mem::replace(&mut row, margin(pad, bar))));
                     used = 0;
                 }
                 piece.push(c);
@@ -1110,10 +1152,10 @@ fn block_lines(rows: Vec<(Vec<Span<'static>>, Color)>, width: u16) -> Vec<Line<'
                 row.push(Span::styled(piece, span.style));
             }
         }
-        out.push(filled(row, used, width + pad, bg));
+        out.push(Line::from(row));
     }
     if width > 0 && !out.is_empty() {
-        out.push(filled(margin(pad, CODE_BG), 0, width + pad, CODE_BG));
+        out.push(Line::default());
     }
     out
 }
@@ -1124,18 +1166,10 @@ fn tasks_key() -> &'static str {
     if std::env::var_os("TMUX").is_some() { "ctrl+b ctrl+b" } else { "ctrl+b" }
 }
 
-/// The `pad` columns of background `bg` a code row starts with.
-fn margin(pad: usize, bg: Color) -> Vec<Span<'static>> {
-    if pad == 0 { Vec::new() } else { vec![Span::styled(" ".repeat(pad), Style::new().fg(CODE_FG).bg(bg))] }
-}
-
-/// `row`, `used` columns of code past its margin, filled with `bg` to
-/// `width` more.
-fn filled(mut row: Vec<Span<'static>>, used: usize, width: usize, bg: Color) -> Line<'static> {
-    if used < width {
-        row.push(Span::styled(" ".repeat(width - used), Style::new().fg(CODE_FG).bg(bg)));
-    }
-    Line::from(row)
+/// The `pad` columns a block row starts with: its bar, in `bar`, then
+/// spaces.
+fn margin(pad: usize, bar: Style) -> Vec<Span<'static>> {
+    if pad == 0 { Vec::new() } else { vec![Span::styled("┃", bar), Span::raw(" ".repeat(pad - 1))] }
 }
 
 /// tui-markdown's styles, but with table borders dim like ours (its dark
@@ -1150,6 +1184,34 @@ impl tui_markdown::StyleSheet for Markdown {
     /// which is the background color in some themes and hides the table.
     fn table_border(&self) -> Style {
         dim()
+    }
+
+    /// Inline code in the theme's cyan on the terminal's background, in
+    /// place of white on black, a dark chip on a light theme.
+    fn code(&self) -> Style {
+        Style::new().fg(Color::Cyan)
+    }
+
+    /// Headings in the accent and the terminal's text, bold, in place of
+    /// a cyan background and the bright cyan slot, which some themes make
+    /// a gray (Solarized).
+    fn heading(&self, level: u8) -> Style {
+        match level {
+            1 => Style::new().fg(accent()).bold().underlined(),
+            2 => Style::new().fg(accent()).bold(),
+            3 => Style::new().bold(),
+            _ => Style::new().bold().italic(),
+        }
+    }
+
+    /// List bullets in the accent, in place of the bright blue slot.
+    fn list_marker(&self) -> Style {
+        Style::new().fg(accent())
+    }
+
+    /// Front matter in yellow, in place of the bright yellow slot.
+    fn metadata_block(&self) -> Style {
+        Style::new().fg(Color::Yellow)
     }
 
     /// The ``` drawn above and below a code block by default; none drops
@@ -4990,7 +5052,7 @@ impl App {
     fn agent_mark(&self) -> Span<'static> {
         match self.agent.as_ref().map(|a| a.state.as_str()) {
             Some("healthy") => Span::styled("■", Style::new().fg(Color::Green)),
-            None | Some("indexing") => Span::styled(self.spinner(), Style::new().fg(pink())),
+            None | Some("indexing") => Span::styled(self.spinner(), Style::new().fg(accent())),
             Some(problem) => Span::styled(format!("■ {}", problem), Style::new().fg(Color::Red)),
         }
     }
@@ -5049,7 +5111,7 @@ impl App {
         // Styled per span: the rows are taken apart into spans below.
         let mut left: Vec<Line<'static>> = crate::BANNER
             .iter()
-            .map(|row| Line::from(Span::styled(*row, Style::new().fg(pink()))))
+            .map(|row| Line::from(Span::styled(*row, Style::new().fg(Color::Magenta))))
             .collect();
         left.push(Line::from(Span::styled("Frontier quality. Local first.", dim())));
         left.push(Line::from(Span::styled("by Smartloop · ? for shortcuts", dim())));
@@ -5159,7 +5221,7 @@ impl App {
             Entry::Error(text) => lines.push(error_line(text)),
             Entry::Summary(text) => {
                 lines.push(Line::from(vec![
-                    Span::styled("■ ", Style::new().fg(pink())),
+                    Span::styled("■ ", Style::new().fg(accent())),
                     Span::styled("Summary", Style::new().add_modifier(Modifier::BOLD)),
                 ]));
                 for line in prose_lines(text, reply_width(width)) {
@@ -5276,7 +5338,7 @@ impl App {
         let adopting = self.adopting() && self.input.is_empty();
         let asked = adopting || (self.asking() && self.input.is_empty());
         let rules = if shell {
-            Style::new().fg(pink())
+            Style::new().fg(accent())
         } else if asked {
             Style::new().fg(Color::Yellow)
         } else {
@@ -5299,7 +5361,7 @@ impl App {
         } else {
             "> "
         };
-        let mark = if asked { Color::Yellow } else { pink() };
+        let mark = if asked { Color::Yellow } else { accent() };
         let prompt = Span::styled(label, Style::new().fg(mark).bold());
         // A token or password shows as dots.
         let input = if self.secret() {
@@ -5361,7 +5423,7 @@ impl App {
     }
 
     /// `  /models     models: enable, disable, download`, one per matching
-    /// command, the highlighted one in pink. A table `width` wide: names in
+    /// command, the highlighted one in the accent color. A table `width` wide: names in
     /// a column as wide as the longest, descriptions wrapped under their
     /// own column. At most `HINT_ROWS` rows show, around the highlighted
     /// one.
@@ -5379,7 +5441,7 @@ impl App {
             .enumerate()
             .map(|(i, (name, what))| {
                 let (mark, style) = if i == at {
-                    ("› ", Style::new().fg(pink()).bold())
+                    ("› ", Style::new().fg(accent()).bold())
                 } else {
                     ("  ", dim())
                 };
@@ -5458,10 +5520,10 @@ impl App {
             };
             let chosen = selected == Some(i);
             let mark = if chosen { "› " } else { "  " };
-            let name = if chosen { Style::new().fg(pink()).bold() } else { key_style() };
+            let name = if chosen { Style::new().fg(accent()).bold() } else { key_style() };
             let show = crate::links::action(name, &format!("show/{}", job.id));
             lines.push(Line::from(vec![
-                Span::styled(mark, Style::new().fg(pink()).bold()),
+                Span::styled(mark, Style::new().fg(accent()).bold()),
                 Span::styled(format!("{} ", self.spinner()), dim()),
                 Span::styled(truncate(command, (area.width as usize).saturating_sub(30).max(10)), show),
                 Span::styled(format!(" ({}{})", format_duration(job.started.elapsed()), background), dim()),
@@ -5495,7 +5557,7 @@ impl App {
             hints.extend(key_hints(&[("enter", "sign in"), ("esc", "cancel")]));
         } else if self.input.starts_with('!') {
             // Shell mode, said as Claude Code says it, in the rules' color.
-            hints.push(Span::styled("! for shell mode", Style::new().fg(pink())));
+            hints.push(Span::styled("! for shell mode", Style::new().fg(accent())));
         } else if self.adopting() && self.input.is_empty() {
             hints.extend(key_hints(&[("enter", "make it a project"), ("esc", "just chat")]));
         } else if self.asking() && self.input.is_empty() {
@@ -5665,7 +5727,7 @@ impl App {
             // Its local copy: ● on disk, ↓ still to download; none for a
             // model only in the cloud.
             let icon = if downloading.is_some() {
-                Span::styled("↓ ", Style::new().fg(pink()))
+                Span::styled("↓ ", Style::new().fg(accent()))
             } else if !m.local {
                 Span::raw("  ")
             } else if m.downloaded {
@@ -5674,7 +5736,7 @@ impl App {
                 Span::styled("↓ ", dim())
             };
             let mut spans = vec![
-                Span::styled(if chosen { "› " } else { "  " }, Style::new().fg(pink()).bold()),
+                Span::styled(if chosen { "› " } else { "  " }, Style::new().fg(accent()).bold()),
                 icon,
                 Span::styled(pad(&name(m, label), name_w), look),
                 Span::styled(pad(size, size_w), look.remove_modifier(Modifier::BOLD)),
@@ -5691,7 +5753,7 @@ impl App {
                         }
                         _ => format!("downloading {}", self.spinner()),
                     },
-                    Style::new().fg(pink()),
+                    Style::new().fg(accent()),
                 ))
             } else if locked(m, signed_out) {
                 // Signed in but still locked: the plan, not the sign-in, is what's missing.
@@ -5843,14 +5905,14 @@ impl App {
             .map(|(i, s)| {
                 let chosen = i == selected;
                 let mut spans = vec![
-                    Span::styled(if chosen { "› " } else { "  " }, Style::new().fg(pink()).bold()),
+                    Span::styled(if chosen { "› " } else { "  " }, Style::new().fg(accent()).bold()),
                     Span::styled(
                         format!("{:<w$}", truncate(&s.name, name_width - 2), w = name_width),
-                        if chosen { Style::new().fg(pink()).bold() } else { Style::new() },
+                        if chosen { Style::new().fg(accent()).bold() } else { Style::new() },
                     ),
                 ];
                 let state = match s.state.as_str() {
-                    "provisioning" => Span::styled(format!("connecting {}", self.spinner()), Style::new().fg(pink())),
+                    "provisioning" => Span::styled(format!("connecting {}", self.spinner()), Style::new().fg(accent())),
                     "failed" => Span::styled("✗ failed", Style::new().fg(Color::Red)),
                     _ => Span::styled(
                         format!("✓ {} tool{}", s.tools, if s.tools == 1 { "" } else { "s" }),
@@ -5912,10 +5974,10 @@ impl App {
             .map(|(i, p)| {
                 let chosen = i == selected;
                 let mut spans = vec![
-                    Span::styled(if chosen { "› " } else { "  " }, Style::new().fg(pink()).bold()),
+                    Span::styled(if chosen { "› " } else { "  " }, Style::new().fg(accent()).bold()),
                     Span::styled(
                         format!("{:<w$}", truncate(&p.name, name_width - 2), w = name_width),
-                        if chosen { Style::new().fg(pink()).bold() } else { Style::new() },
+                        if chosen { Style::new().fg(accent()).bold() } else { Style::new() },
                     ),
                 ];
                 let state = match (current == Some(p.id.as_str()), p.system) {
@@ -5933,8 +5995,8 @@ impl App {
         for (i, label) in ["+ New project", "+ Import project"].into_iter().enumerate() {
             let chosen = selected == list.len() + i;
             lines.push(Line::from(vec![
-                Span::styled(if chosen { "› " } else { "  " }, Style::new().fg(pink()).bold()),
-                Span::styled(label, if chosen { Style::new().fg(pink()).bold() } else { dim() }),
+                Span::styled(if chosen { "› " } else { "  " }, Style::new().fg(accent()).bold()),
+                Span::styled(label, if chosen { Style::new().fg(accent()).bold() } else { dim() }),
             ]));
         }
         frame.render_widget(Paragraph::new(lines).block(block), area);
@@ -5985,7 +6047,7 @@ impl App {
                 } else if credits.low() {
                     Color::Yellow
                 } else {
-                    pink()
+                    accent()
                 };
                 head.push(Span::styled(progress::bar(fraction, USAGE_BAR), Style::new().fg(color)));
                 head.push(Span::styled(format!("  {} used", credits.percent()), key_style()));
@@ -6838,7 +6900,7 @@ fn setup_line(setup: &StepList) -> Line<'static> {
     if step.state == State::Failed {
         return Line::from(vec![Span::styled("✗ ", Style::new().fg(Color::Red)), Span::raw(step.label.clone())]);
     }
-    let mut spans = vec![Span::styled("■ ", Style::new().fg(pink())), Span::raw(step.label.clone())];
+    let mut spans = vec![Span::styled("■ ", Style::new().fg(accent())), Span::raw(step.label.clone())];
     if step.state == State::Active {
         match step.bytes {
             Some((done, total)) if total > 0 => spans.push(Span::styled(
@@ -7538,13 +7600,13 @@ fn dim() -> Style {
     Style::new().add_modifier(Modifier::DIM)
 }
 
-/// Smartloop brand pink (#e55d9c), in 24-bit color where the terminal
-/// supports it and the nearest 256-color shade elsewhere.
-fn pink() -> Color {
-    let truecolor = std::env::var("COLORTERM")
-        .map(|v| v.contains("truecolor") || v.contains("24bit"))
-        .unwrap_or(false);
-    if truecolor { Color::Rgb(229, 93, 156) } else { Color::Indexed(169) }
+/// The accent color: ANSI blue, so the terminal's theme picks its shade
+/// and it sits with the rest of the palette, light or dark. The DOCENT
+/// wordmark keeps to magenta, the slot nearest the brand's pink. Themes keep
+/// magenta pink or purple whatever their hue, but many put their own accent
+/// in the blue slot (Omarchy's Osaka Jade and Gruvbox, for two).
+fn accent() -> Color {
+    Color::Blue
 }
 
 /// `text` in lines at most `width` wide, broken between words; a word
@@ -7772,7 +7834,7 @@ mod tests {
     }
 
     #[test]
-    fn the_prompt_rules_turn_pink_while_a_bang_command_is_typed() {
+    fn the_prompt_rules_turn_accent_while_a_bang_command_is_typed() {
         let rule_colors = |app: &App| {
             let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
             terminal.draw(|f| app.draw(f)).unwrap();
@@ -7781,10 +7843,10 @@ mod tests {
         };
         let mut app = app();
         app.phase = Phase::Ready;
-        assert!(rule_colors(&app).iter().all(|&c| c != pink()));
+        assert!(rule_colors(&app).iter().all(|&c| c != accent()));
         app.input = "!ls".into();
         let colors = rule_colors(&app);
-        assert!(colors.len() >= 2 && colors.iter().rev().take(2).all(|&c| c == pink()), "{:?}", colors);
+        assert!(colors.len() >= 2 && colors.iter().rev().take(2).all(|&c| c == accent()), "{:?}", colors);
         // As in Claude Code's shell mode: `!` leads the prompt in the `>`'s
         // place, not twice over, and the footer says what mode this is.
         let text = screen(&app, 40, 12);
@@ -10968,6 +11030,40 @@ mod tests {
     }
 
     #[test]
+    fn prose_keeps_to_the_slots_every_theme_sets() {
+        let lines = prose_lines("# Title\n\n## Part\n\n### Step\n\n#### Note\n\n- a `call()` here\n- [a link](https://example.com)\n\n> quoted", 60);
+        let colors: Vec<Color> = lines.iter().flat_map(|l| &l.spans).flat_map(|s| [s.style.fg, s.style.bg]).flatten().collect();
+        // Black, white and the grays and bright slots vary most between
+        // themes: Solarized makes them grays, its bright black the
+        // background itself, and a light theme's white vanishes.
+        let shaky = |c: &Color| {
+            matches!(
+                c,
+                Color::Black | Color::White | Color::Gray | Color::DarkGray | Color::Rgb(..) | Color::Indexed(_)
+                    | Color::LightRed | Color::LightGreen | Color::LightYellow | Color::LightBlue | Color::LightMagenta | Color::LightCyan
+            )
+        };
+        assert!(!colors.iter().any(shaky), "{:?}", colors);
+        let call = lines.iter().flat_map(|l| &l.spans).find(|s| s.content.contains("call()")).expect("inline code");
+        assert_eq!((call.style.fg, call.style.bg), (Some(Color::Cyan), None), "{:?}", call);
+    }
+
+    #[test]
+    fn code_takes_the_terminals_colors() {
+        let lines = code_lines("```rust\n// note\nfn main() { let x = \"hi\"; 42 }\n```", 60);
+        let colors: Vec<Color> = lines.iter().flat_map(|l| &l.spans).flat_map(|s| [s.style.fg, s.style.bg]).flatten().collect();
+        assert!(!colors.iter().any(|c| matches!(c, Color::Rgb(..))), "{:?}", colors);
+        let dim = lines.iter().flat_map(|l| &l.spans).find(|s| s.content.contains("note")).expect("the comment");
+        assert!(dim.style.add_modifier.contains(Modifier::DIM) && dim.style.fg == Some(Color::Reset), "the comment is dim text: {:?}", dim);
+        assert!(!colors.contains(&Color::DarkGray), "no gray slot, which can be the background: {:?}", colors);
+        assert!(colors.iter().any(|c| *c != Color::Reset), "it's highlighted: {:?}", colors);
+        assert_eq!(slot(Color::Rgb(0xbf, 0x61, 0x6a)), Color::Red);
+        assert_eq!(slot(Color::Rgb(0x8f, 0xa1, 0xb3)), Color::Blue);
+        assert_eq!(slot(Color::Rgb(0xc0, 0xc5, 0xce)), Color::Reset);
+        assert_eq!(slot(Color::Rgb(40, 200, 60)), Color::Green);
+    }
+
+    #[test]
     fn code_blocks_are_drawn_as_blocks() {
         let reply = Reply {
             text: "Go:\n\n```go\nfunc main() {\n\tfmt.Println(\"a long line that wraps\")\n}\n```\n\nThen `run`.".into(),
@@ -10979,17 +11075,17 @@ mod tests {
         assert_eq!(rows[0], "Go:");
         assert_eq!(rows[1], "");
         // Tabs expanded, rows cut at the width less the margins, each
-        // filled to it.
-        assert_eq!(rows[2], "  func main() {     ");
-        assert_eq!(rows[3], "      fmt.Println(  ");
-        assert_eq!(rows[4], "  \"a long line tha  ");
-        assert_eq!(rows[5], "  t wraps\")         ");
-        assert_eq!(rows[6], "  }                 ");
-        // A row of background closes the block.
-        assert_eq!(rows[7], "                    ");
-        assert!(rows[2..8].iter().all(|row| width(row) == 20), "{:?}", rows);
-        assert!(lines[2..8].iter().all(|l| l.spans.iter().all(|s| s.style.bg == Some(CODE_BG))), "{:?}", lines);
-        assert!(lines[2..8].iter().all(|l| l.spans.iter().all(|s| s.style.fg.is_some())), "{:?}", lines);
+        // behind a dim bar.
+        assert_eq!(rows[2], "┃ func main() {");
+        assert_eq!(rows[3], "┃     fmt.Println(");
+        assert_eq!(rows[4], "┃ \"a long line tha");
+        assert_eq!(rows[5], "┃ t wraps\")");
+        assert_eq!(rows[6], "┃ }");
+        // A blank row closes the block.
+        assert_eq!(rows[7], "");
+        assert!(rows[2..7].iter().all(|row| width(row) <= 18), "{:?}", rows);
+        assert!(lines[2..7].iter().all(|l| l.spans[0].style == dim()), "{:?}", lines);
+        assert!(lines[2..7].iter().all(|l| l.spans.iter().all(|s| !matches!(s.style.bg, Some(c) if c != Color::Reset))), "{:?}", lines);
         assert_eq!(rows[8], "");
         assert_eq!(rows[9], "Then run.");
         // A block still open while the reply streams is code to its end.
@@ -11055,9 +11151,9 @@ mod tests {
         let rows: Vec<String> = reply.body(40).iter().map(|l| l.to_string().trim_end().to_string()).collect();
         let at = |rows: &[String]| rows.iter().position(|r| r == "← main.rs  +1 −1").unwrap_or_else(|| panic!("{:?}", rows));
         let h = at(&rows);
-        // Each hunk under its header, the lines numbered in the old and
-        // the new file, as opencode shows an edit.
-        assert_eq!(rows[h + 1..h + 5], ["  @@ -1,2 +1,2 @@", "   1  1  fn main() {", "   2    -    old();", "      2 +    new();"]);
+        // Each line numbered once: where it is in the new file, or in the
+        // old for one taken out. The first hunk needs no header.
+        assert_eq!(rows[h + 1..h + 4], ["┃  1  fn main() {", "┃  2 -    old();", "┃  2 +    new();"]);
         assert!(!rows.iter().any(|r| r.contains("-}")), "{:?}", rows);
         // Closed: the whole change. A new file is all additions.
         reply.ended = None;
@@ -11066,9 +11162,9 @@ mod tests {
         reply.rendered_at.set(None);
         let rows: Vec<String> = reply.body(40).iter().map(|l| l.to_string().trim_end().to_string()).collect();
         let h = at(&rows);
-        assert_eq!(rows[h + 2..h + 6], ["   1  1  fn main() {", "   2    -    old();", "      2 +    new();", "   3  3  }"]);
+        assert_eq!(rows[h + 1..h + 5], ["┃  1  fn main() {", "┃  2 -    old();", "┃  2 +    new();", "┃  3  }"]);
         assert!(rows.contains(&"# lib.rs  +1".to_string()), "{:?}", rows);
-        assert!(rows.contains(&"   1 +pub fn l() {}".to_string()), "{:?}", rows);
+        assert!(rows.contains(&"┃  1 +pub fn l() {}".to_string()), "{:?}", rows);
         // Written since, the change still reads against the file as it was.
         std::fs::write(dir.path().join("main.rs"), "fn main() {\n    new();\n}\n").unwrap();
         reply.text.push(' ');
@@ -11083,7 +11179,7 @@ mod tests {
         reply.rendered_at.set(None);
         let rows: Vec<String> = reply.body(40).iter().map(|l| l.to_string().trim_end().to_string()).collect();
         assert!(rows.contains(&"← big.rs · less than the file, so not written over it".to_string()), "{:?}", rows);
-        assert!(rows.contains(&"  line 1".to_string()) && !rows.iter().any(|r| r.contains("-line")), "{:?}", rows);
+        assert!(rows.contains(&"┃ line 1".to_string()) && !rows.iter().any(|r| r.contains("-line")), "{:?}", rows);
         // Shown the file whole, the agent's shorter one is all of it.
         reply.whole = vec!["big.rs".into()];
         reply.text.push_str("\nDone.");
@@ -11093,7 +11189,7 @@ mod tests {
         // Without a folder, a reply's code shows as it is.
         let plain = Reply { text: "`main.rs`\n```rust\nfn main() {}\n```".into(), ..Default::default() };
         let rows: Vec<String> = plain.body(40).iter().map(|l| l.to_string().trim_end().to_string()).collect();
-        assert!(rows.contains(&"  fn main() {}".to_string()), "{:?}", rows);
+        assert!(rows.contains(&"┃ fn main() {}".to_string()), "{:?}", rows);
     }
 
     #[test]
@@ -11194,7 +11290,7 @@ mod tests {
                 "  - one step",
                 "  - two",
                 "",
-                "    fn main() {}",
+                "  ┃ fn main() {}",
                 "",
                 "",
                 "  ┌───┬───┐",
