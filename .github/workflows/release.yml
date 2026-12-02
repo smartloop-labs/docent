@@ -74,8 +74,8 @@ jobs:
           # touching any dependency version.
           cargo update --workspace --quiet
 
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.name "docent-code"
+          git config user.email "364179894+docent-code@users.noreply.github.com"
           git add Cargo.toml Cargo.lock
           git commit -m "Bump version to ${VERSION}"
           git tag "$TAG"

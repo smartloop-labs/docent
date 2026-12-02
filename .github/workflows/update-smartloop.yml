@@ -45,8 +45,8 @@ jobs:
             exit 0
           fi
           VERSION=$(grep -A1 '^name = "smartloop"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.name "docent-code"
+          git config user.email "364179894+docent-code@users.noreply.github.com"
           git add Cargo.toml Cargo.lock
           git commit -m "Update smartloop to ${VERSION}"
           git push origin HEAD:main
