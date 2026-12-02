@@ -1000,7 +1000,7 @@ fn code_lines(markdown: &str, width: u16) -> Vec<Line<'static>> {
             }
             spans.push(Span::styled(text, style));
         }
-        rows.push((spans, CODE_BG));
+        rows.push((spans, dim()));
     }
     block_lines(rows, width)
 }
@@ -1054,9 +1054,9 @@ const REMOVED_BG: Color = Color::Reset;
 
 /// A file's change laid out as a block, the way opencode shows an edit:
 /// a line naming the file with what the change adds and removes, then
-/// each hunk under its `@@` header, every line numbered in the old and
-/// the new file, those put in green and those taken out red, with their
-/// sign ahead of them.
+/// its hunks, a dim `⋯` between them, each line numbered once (where it
+/// is in the new file, or in the old for one taken out), those put in
+/// green and those taken out red, with their sign ahead of them.
 fn diff_lines(diff: &files::Diff, width: u16) -> Vec<Line<'static>> {
     use files::DiffLine;
     let mut head = vec![
@@ -1068,8 +1068,7 @@ fn diff_lines(diff: &files::Diff, width: u16) -> Vec<Line<'static>> {
         head.push(Span::styled(format!(" −{}", diff.removed), Style::new().fg(Color::Red)));
     }
     let mut lines = vec![Line::from(head)];
-    // The gutter holds the old and the new line number, as wide as the
-    // largest; a new file's lines have only the new one.
+    // The gutter holds one line number, as wide as the largest.
     let largest = diff.lines.iter().map(|l| match l {
         DiffLine::Keep(o, n, _) => (*o).max(*n),
         DiffLine::Add(n, _) => *n,
@@ -1077,73 +1076,73 @@ fn diff_lines(diff: &files::Diff, width: u16) -> Vec<Line<'static>> {
         _ => 0,
     }).max().unwrap_or(0);
     let digits = largest.to_string().len().max(2);
-    let number = |n: Option<usize>| match n {
-        Some(n) => format!("{:>digits$}", n),
-        None => " ".repeat(digits),
+    let gutter = |n: usize, bg: Color| {
+        Span::styled(format!("{:>digits$} ", n), Style::new().fg(CODE_FG).bg(bg).add_modifier(Modifier::DIM))
     };
-    let gutter = |old: Option<usize>, new: Option<usize>, bg: Color| {
-        let text = if diff.created { format!("{} ", number(new)) } else { format!("{} {} ", number(old), number(new)) };
-        Span::styled(text, Style::new().fg(CODE_FG).bg(bg).add_modifier(Modifier::DIM))
-    };
+    let mut hunks = 0;
     let code = |text: &str, fg: Color, bg: Color| Span::styled(expand_tabs(text, CODE_TAB), Style::new().fg(fg).bg(bg));
-    let rows: Vec<(Vec<Span<'static>>, Color)> = diff
+    let rows: Vec<(Vec<Span<'static>>, Style)> = diff
         .lines
         .iter()
-        .map(|line| match line {
-            DiffLine::Hunk { old, new } => {
-                let header = format!("@@ -{},{} +{},{} @@", old.0, old.1, new.0, new.1);
-                (vec![Span::styled(header, Style::new().fg(CODE_FG).bg(CODE_BG).add_modifier(Modifier::DIM))], CODE_BG)
+        .filter_map(|line| Some(match line {
+            DiffLine::Hunk { .. } => {
+                hunks += 1;
+                if hunks == 1 {
+                    return None;
+                }
+                (vec![Span::styled(format!("{:>digits$}", "⋯"), Style::new().fg(CODE_FG).bg(CODE_BG).add_modifier(Modifier::DIM))], dim())
             }
-            DiffLine::Keep(old, new, text) => {
-                (vec![gutter(Some(*old), Some(*new), CODE_BG), Span::styled(" ", Style::new().bg(CODE_BG)), code(text, CODE_FG, CODE_BG)], CODE_BG)
+            DiffLine::Keep(_, new, text) => {
+                (vec![gutter(*new, CODE_BG), Span::styled(" ", Style::new().bg(CODE_BG)), code(text, CODE_FG, CODE_BG)], dim())
             }
             DiffLine::Add(new, text) => (
                 vec![
-                    gutter(None, Some(*new), ADDED_BG),
+                    gutter(*new, ADDED_BG),
                     Span::styled("+", Style::new().fg(Color::Green).bg(ADDED_BG)),
                     code(text, Color::Green, ADDED_BG),
                 ],
-                ADDED_BG,
+                Style::new().fg(Color::Green),
             ),
             DiffLine::Remove(old, text) => (
                 vec![
-                    gutter(Some(*old), None, REMOVED_BG),
+                    gutter(*old, REMOVED_BG),
                     Span::styled("-", Style::new().fg(Color::Red).bg(REMOVED_BG)),
                     code(text, Color::Red, REMOVED_BG),
                 ],
-                REMOVED_BG,
+                Style::new().fg(Color::Red),
             ),
             DiffLine::Fold(n) => (
                 vec![Span::styled(format!("… {} more lines", n), Style::new().fg(CODE_FG).bg(CODE_BG).add_modifier(Modifier::DIM))],
-                CODE_BG,
+                dim(),
             ),
-        })
+        }))
         .collect();
     lines.extend(block_lines(rows, width));
     lines
 }
 
-/// Rows of spans laid out as a block: each split into rows of `width`
-/// rather than wrapped as prose, each row filled with its background to
-/// the width, with `CODE_PAD` columns of background either side and a row
-/// of it below.
-fn block_lines(rows: Vec<(Vec<Span<'static>>, Color)>, width: u16) -> Vec<Line<'static>> {
+/// Rows of spans laid out as a block: each split
+/// into rows of `width` rather than wrapped as prose, behind a `┃` bar in
+/// its row's style (dim for code, green or red for a changed line), the
+/// bar and a space taking `CODE_PAD` columns, and a blank row below. Only
+/// terminal slots: no background, so the block reads in any theme.
+fn block_lines(rows: Vec<(Vec<Span<'static>>, Style)>, width: u16) -> Vec<Line<'static>> {
     let pad = if width as usize > 2 * CODE_PAD { CODE_PAD } else { 0 };
     let width = (width as usize).saturating_sub(2 * pad);
     let mut out = Vec::new();
-    for (spans, bg) in rows {
+    for (spans, bar) in rows {
         if width == 0 {
             out.push(Line::from(spans));
             continue;
         }
-        let (mut row, mut used): (Vec<Span<'static>>, usize) = (margin(pad, bg), 0);
+        let (mut row, mut used): (Vec<Span<'static>>, usize) = (margin(pad, bar), 0);
         for span in spans {
             let mut piece = String::new();
             for c in span.content.chars() {
                 let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
                 if used + w > width && used > 0 {
                     row.push(Span::styled(std::mem::take(&mut piece), span.style));
-                    out.push(filled(std::mem::replace(&mut row, margin(pad, bg)), used, width + pad, bg));
+                    out.push(Line::from(std::mem::replace(&mut row, margin(pad, bar))));
                     used = 0;
                 }
                 piece.push(c);
@@ -1153,10 +1152,10 @@ fn block_lines(rows: Vec<(Vec<Span<'static>>, Color)>, width: u16) -> Vec<Line<'
                 row.push(Span::styled(piece, span.style));
             }
         }
-        out.push(filled(row, used, width + pad, bg));
+        out.push(Line::from(row));
     }
     if width > 0 && !out.is_empty() {
-        out.push(filled(margin(pad, CODE_BG), 0, width + pad, CODE_BG));
+        out.push(Line::default());
     }
     out
 }
@@ -1167,18 +1166,10 @@ fn tasks_key() -> &'static str {
     if std::env::var_os("TMUX").is_some() { "ctrl+b ctrl+b" } else { "ctrl+b" }
 }
 
-/// The `pad` columns of background `bg` a code row starts with.
-fn margin(pad: usize, bg: Color) -> Vec<Span<'static>> {
-    if pad == 0 { Vec::new() } else { vec![Span::styled(" ".repeat(pad), Style::new().fg(CODE_FG).bg(bg))] }
-}
-
-/// `row`, `used` columns of code past its margin, filled with `bg` to
-/// `width` more.
-fn filled(mut row: Vec<Span<'static>>, used: usize, width: usize, bg: Color) -> Line<'static> {
-    if used < width {
-        row.push(Span::styled(" ".repeat(width - used), Style::new().fg(CODE_FG).bg(bg)));
-    }
-    Line::from(row)
+/// The `pad` columns a block row starts with: its bar, in `bar`, then
+/// spaces.
+fn margin(pad: usize, bar: Style) -> Vec<Span<'static>> {
+    if pad == 0 { Vec::new() } else { vec![Span::styled("┃", bar), Span::raw(" ".repeat(pad - 1))] }
 }
 
 /// tui-markdown's styles, but with table borders dim like ours (its dark
@@ -11084,17 +11075,17 @@ mod tests {
         assert_eq!(rows[0], "Go:");
         assert_eq!(rows[1], "");
         // Tabs expanded, rows cut at the width less the margins, each
-        // filled to it.
-        assert_eq!(rows[2], "  func main() {     ");
-        assert_eq!(rows[3], "      fmt.Println(  ");
-        assert_eq!(rows[4], "  \"a long line tha  ");
-        assert_eq!(rows[5], "  t wraps\")         ");
-        assert_eq!(rows[6], "  }                 ");
-        // A row of background closes the block.
-        assert_eq!(rows[7], "                    ");
-        assert!(rows[2..8].iter().all(|row| width(row) == 20), "{:?}", rows);
-        assert!(lines[2..8].iter().all(|l| l.spans.iter().all(|s| s.style.bg == Some(CODE_BG))), "{:?}", lines);
-        assert!(lines[2..8].iter().all(|l| l.spans.iter().all(|s| s.style.fg.is_some())), "{:?}", lines);
+        // behind a dim bar.
+        assert_eq!(rows[2], "┃ func main() {");
+        assert_eq!(rows[3], "┃     fmt.Println(");
+        assert_eq!(rows[4], "┃ \"a long line tha");
+        assert_eq!(rows[5], "┃ t wraps\")");
+        assert_eq!(rows[6], "┃ }");
+        // A blank row closes the block.
+        assert_eq!(rows[7], "");
+        assert!(rows[2..7].iter().all(|row| width(row) <= 18), "{:?}", rows);
+        assert!(lines[2..7].iter().all(|l| l.spans[0].style == dim()), "{:?}", lines);
+        assert!(lines[2..7].iter().all(|l| l.spans.iter().all(|s| !matches!(s.style.bg, Some(c) if c != Color::Reset))), "{:?}", lines);
         assert_eq!(rows[8], "");
         assert_eq!(rows[9], "Then run.");
         // A block still open while the reply streams is code to its end.
@@ -11160,9 +11151,9 @@ mod tests {
         let rows: Vec<String> = reply.body(40).iter().map(|l| l.to_string().trim_end().to_string()).collect();
         let at = |rows: &[String]| rows.iter().position(|r| r == "← main.rs  +1 −1").unwrap_or_else(|| panic!("{:?}", rows));
         let h = at(&rows);
-        // Each hunk under its header, the lines numbered in the old and
-        // the new file, as opencode shows an edit.
-        assert_eq!(rows[h + 1..h + 5], ["  @@ -1,2 +1,2 @@", "   1  1  fn main() {", "   2    -    old();", "      2 +    new();"]);
+        // Each line numbered once: where it is in the new file, or in the
+        // old for one taken out. The first hunk needs no header.
+        assert_eq!(rows[h + 1..h + 4], ["┃  1  fn main() {", "┃  2 -    old();", "┃  2 +    new();"]);
         assert!(!rows.iter().any(|r| r.contains("-}")), "{:?}", rows);
         // Closed: the whole change. A new file is all additions.
         reply.ended = None;
@@ -11171,9 +11162,9 @@ mod tests {
         reply.rendered_at.set(None);
         let rows: Vec<String> = reply.body(40).iter().map(|l| l.to_string().trim_end().to_string()).collect();
         let h = at(&rows);
-        assert_eq!(rows[h + 2..h + 6], ["   1  1  fn main() {", "   2    -    old();", "      2 +    new();", "   3  3  }"]);
+        assert_eq!(rows[h + 1..h + 5], ["┃  1  fn main() {", "┃  2 -    old();", "┃  2 +    new();", "┃  3  }"]);
         assert!(rows.contains(&"# lib.rs  +1".to_string()), "{:?}", rows);
-        assert!(rows.contains(&"   1 +pub fn l() {}".to_string()), "{:?}", rows);
+        assert!(rows.contains(&"┃  1 +pub fn l() {}".to_string()), "{:?}", rows);
         // Written since, the change still reads against the file as it was.
         std::fs::write(dir.path().join("main.rs"), "fn main() {\n    new();\n}\n").unwrap();
         reply.text.push(' ');
@@ -11188,7 +11179,7 @@ mod tests {
         reply.rendered_at.set(None);
         let rows: Vec<String> = reply.body(40).iter().map(|l| l.to_string().trim_end().to_string()).collect();
         assert!(rows.contains(&"← big.rs · less than the file, so not written over it".to_string()), "{:?}", rows);
-        assert!(rows.contains(&"  line 1".to_string()) && !rows.iter().any(|r| r.contains("-line")), "{:?}", rows);
+        assert!(rows.contains(&"┃ line 1".to_string()) && !rows.iter().any(|r| r.contains("-line")), "{:?}", rows);
         // Shown the file whole, the agent's shorter one is all of it.
         reply.whole = vec!["big.rs".into()];
         reply.text.push_str("\nDone.");
@@ -11198,7 +11189,7 @@ mod tests {
         // Without a folder, a reply's code shows as it is.
         let plain = Reply { text: "`main.rs`\n```rust\nfn main() {}\n```".into(), ..Default::default() };
         let rows: Vec<String> = plain.body(40).iter().map(|l| l.to_string().trim_end().to_string()).collect();
-        assert!(rows.contains(&"  fn main() {}".to_string()), "{:?}", rows);
+        assert!(rows.contains(&"┃ fn main() {}".to_string()), "{:?}", rows);
     }
 
     #[test]
@@ -11299,7 +11290,7 @@ mod tests {
                 "  - one step",
                 "  - two",
                 "",
-                "    fn main() {}",
+                "  ┃ fn main() {}",
                 "",
                 "",
                 "  ┌───┬───┐",
