@@ -11,8 +11,28 @@ use std::time::Duration;
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 
-/// The end of each command's output kept for the summary, in characters.
-const OUTPUT_KEPT: usize = 800;
+/// The end of a failed command's output kept for the summary, in
+/// characters.
+const OUTPUT_KEPT: usize = 250;
+
+/// The start of each command kept for the summary, in characters.
+const COMMAND_KEPT: usize = 120;
+
+/// Programs that only look around: a script of nothing else changes
+/// nothing, and the files it led to are in the record already.
+/// `sed` is one too, unless it edits in place.
+const EXPLORING: &[&str] = &["ls", "cat", "grep", "rg", "find", "head", "tail", "wc", "pwd", "tree", "sed"];
+
+/// Programs that do nothing worth keeping either way, in a script that
+/// looks around: `cd x && grep …`, `grep … || echo "none"`.
+const INCIDENTAL: &[&str] = &["cd", "echo"];
+
+/// `git` subcommands that only look.
+const GIT_LOOKING: &[&str] = &["status", "diff", "log", "show"];
+
+/// Programs that cut down what a command printed, on the end of its pipe:
+/// `cargo test 2>&1 | tail -10` is `cargo test` run again.
+const FILTERS: &[&str] = &["head", "tail", "grep"];
 
 /// How long the summary may take before the plain one stands in.
 const SUMMARY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -69,9 +89,21 @@ impl TaskRecord {
         }
     }
 
-    /// A command that ended, with the end of what it printed.
+    /// A command that ended, with the end of what it printed if it didn't
+    /// succeed. Only the latest run of each counts, as fix rounds run it
+    /// again, and scripts that only look around aren't kept at all. A
+    /// leading `cd <dir> &&` goes, as commands run in the project anyway,
+    /// and so do filters on the end that only cut down what it printed.
+    /// Only its first line is kept, as scripts can carry whole files.
     pub fn command(&mut self, command: &str, exit_code: Option<i32>, output: &str) {
-        self.commands.push(Command { command: command.to_string(), exit_code, output: tail(output.trim(), OUTPUT_KEPT) });
+        let command = without_filters(without_cd(command));
+        if exploring(command) {
+            return;
+        }
+        let output = if exit_code == Some(0) { String::new() } else { tail(output.trim(), OUTPUT_KEPT) };
+        let command = shortened(command);
+        self.commands.retain(|c| c.command != command);
+        self.commands.push(Command { command, exit_code, output });
     }
 
     /// A check of the result: only the latest of each counts, as fix rounds
@@ -136,7 +168,7 @@ impl TaskRecord {
                 .commands
                 .iter()
                 .filter(|c| c.exit_code != Some(0))
-                .map(|c| c.command.lines().next().unwrap_or_default())
+                .map(|c| c.command.trim_end_matches('…'))
                 .collect();
             let ran = match self.commands.len() {
                 1 => "Ran 1 command".to_string(),
@@ -182,6 +214,93 @@ fn capitalized(text: &str) -> String {
         Some(first) => first.to_uppercase().chain(chars).collect(),
         None => String::new(),
     }
+}
+
+/// Whether every part of the script `command` runs a program in
+/// `EXPLORING`, writing nothing: `grep -rn x . | head` is, while
+/// `cat > a.rs` and `ls && cargo build` aren't.
+fn exploring(command: &str) -> bool {
+    // Output thrown away writes nothing.
+    let command = command.replace("2>&1", "").replace("2>/dev/null", "").replace(">/dev/null", "");
+    if command.contains('>') {
+        return false;
+    }
+    let mut parts = command.split(['\n', '|', '&', ';']).map(str::trim).filter(|p| !p.is_empty()).peekable();
+    parts.peek().is_some()
+        && parts.all(|part| {
+            let mut words = part.split_whitespace();
+            let asking = part.split_whitespace().any(|w| w == "--help" || w == "--version");
+            match words.next() {
+                _ if asking => true,
+                Some("sed") => !words.any(|w| w.starts_with("-i") || w.starts_with("--in-place")),
+                Some("git") => words.next().is_some_and(|sub| GIT_LOOKING.contains(&sub)),
+                Some(program) => EXPLORING.contains(&program) || INCIDENTAL.contains(&program),
+                None => false,
+            }
+        })
+}
+
+/// The first line of `command`, at most `COMMAND_KEPT` characters of it,
+/// marked when cut: a heredoc or a `sed` script carries what it writes.
+fn shortened(command: &str) -> String {
+    let first = command.lines().next().unwrap_or_default().trim_end();
+    let cut = first.char_indices().nth(COMMAND_KEPT).map(|(at, _)| at);
+    match cut {
+        Some(at) => format!("{}…", &first[..at]),
+        None if first.len() < command.trim_end().len() => format!("{first}…"),
+        None => first.to_string(),
+    }
+}
+
+/// `command` without the filters on the end of its pipe, and a `2>&1`
+/// feeding them: `cargo clippy 2>&1 | grep -A 30 "a\|b"` is `cargo
+/// clippy`. A command that is only a filter is left as it is.
+fn without_filters(command: &str) -> &str {
+    let mut rest = command.trim_end();
+    while let Some(at) = last_pipe(rest) {
+        let filter = rest[at + 1..].trim();
+        let program = filter.split_whitespace().next().unwrap_or_default();
+        let head = rest[..at].trim_end();
+        if !FILTERS.contains(&program) || filter.contains('>') || head.is_empty() {
+            break;
+        }
+        rest = head;
+    }
+    rest.strip_suffix("2>&1").map_or(rest, str::trim_end)
+}
+
+/// Where the last `|` piping one program into the next is, outside quotes
+/// and not half of an `||`.
+fn last_pipe(command: &str) -> Option<usize> {
+    let bytes = command.as_bytes();
+    let (mut quote, mut escaped, mut last) = (None, false, None);
+    for (i, &b) in bytes.iter().enumerate() {
+        match (quote, b) {
+            _ if escaped => escaped = false,
+            (_, b'\\') => escaped = true,
+            (None, b'\'' | b'"') => quote = Some(b),
+            (Some(q), _) if b == q => quote = None,
+            (None, b'|') => {
+                let doubled = bytes.get(i + 1) == Some(&b'|') || (i > 0 && bytes[i - 1] == b'|');
+                last = if doubled { last } else { Some(i) };
+            }
+            _ => {}
+        }
+    }
+    last
+}
+
+/// `command` without the `cd <dir> &&` it starts with, if any: models
+/// start every command in the project's folder, by its whole path.
+fn without_cd(command: &str) -> &str {
+    let mut rest = command.trim_start();
+    while let Some(after) = rest.strip_prefix("cd ") {
+        match after.split_once("&&") {
+            Some((dir, then)) if !dir.contains(['\n', ';', '|']) => rest = then.trim_start(),
+            _ => break,
+        }
+    }
+    rest
 }
 
 /// The last `max` characters of `text`, marked when cut.
@@ -300,7 +419,7 @@ mod tests {
         assert_eq!(body["request"], "add a --verbose flag");
         assert_eq!(body["reply"], "Done.");
         assert_eq!(body["files"][0], json!({"path": "src/main.rs", "change": "updated", "added": 12, "removed": 3}));
-        assert_eq!(body["commands"][0], json!({"command": "cargo build", "exit_code": 0, "output": "Finished"}));
+        assert_eq!(body["commands"][0], json!({"command": "cargo build", "exit_code": 0, "output": ""}));
         assert_eq!(body["checks"], json!([{"command": "cargo test", "passed": true}]));
     }
 
@@ -311,6 +430,126 @@ mod tests {
         let output = &task.commands[0].output;
         assert!(output.ends_with("error: at the end") && output.starts_with('…'));
         assert_eq!(output.chars().count(), OUTPUT_KEPT + 1);
+    }
+
+    #[test]
+    fn a_success_keeps_no_output() {
+        let mut task = TaskRecord::new("x");
+        task.command("cargo build", Some(0), "Compiling\nFinished");
+        task.command("cargo run", Some(101), "panic");
+        task.command("cargo watch", None, "stopped here");
+        let outputs: Vec<&str> = task.commands.iter().map(|c| c.output.as_str()).collect();
+        assert_eq!(outputs, ["", "panic", "stopped here"]);
+    }
+
+    #[test]
+    fn only_the_latest_run_of_a_command_counts() {
+        let mut task = TaskRecord::new("x");
+        task.command("cargo build", Some(101), "error[E0425]");
+        task.command("cargo fmt", Some(0), "");
+        task.command("cargo build", Some(0), "Finished");
+        assert_eq!(
+            task.commands,
+            vec![
+                Command { command: "cargo fmt".into(), exit_code: Some(0), output: String::new() },
+                Command { command: "cargo build".into(), exit_code: Some(0), output: String::new() },
+            ]
+        );
+    }
+
+    #[test]
+    fn exploring_is_not_recorded() {
+        let mut task = TaskRecord::new("x");
+        for looked in [
+            "ls",
+            "grep -rn x .",
+            "cat a.rs | head -20",
+            "ls src\ncat src/main.rs",
+            "rg foo | wc -l",
+            "cd /p && grep -n \"fn a\" src/main.rs || echo \"No matches found\"",
+            "cd /p && sed -n '30,50p' src/main.rs",
+            "grep -rn x . 2>/dev/null",
+            "find . -name '*.rs' 2>&1 | head",
+            "git status",
+            "git diff src/main.rs",
+            "rustc --version",
+            "cargo run --help | head -20",
+            "./target/debug/docent --help | head -20",
+        ] {
+            task.command(looked, Some(1), "nothing");
+        }
+        assert!(task.commands.is_empty(), "{:?}", task.commands);
+        let kept = [
+            "cat > a.rs",
+            "grep x a.rs > hits",
+            "ls && cargo build",
+            "cargo test",
+            "sed -i '' 37d src/main.rs",
+            "echo x > a.rs",
+            "git checkout src/main.rs",
+            "git commit -m 'show it'",
+        ];
+        for command in kept {
+            task.command(command, Some(0), "");
+        }
+        let recorded: Vec<&str> = task.commands.iter().map(|c| c.command.as_str()).collect();
+        assert_eq!(recorded, kept);
+    }
+
+    #[test]
+    fn only_the_start_of_a_long_command_is_kept() {
+        let mut task = TaskRecord::new("x");
+        task.command("cat > temp.rs << 'EOF'\n/// a doc comment\nfn tail() {}\nEOF", Some(0), "");
+        task.command(&format!("sed -i '' '289c\\ {}' src/summary.rs", "x".repeat(200)), Some(1), "sed: error");
+        task.command("cargo build  \n", Some(0), "");
+        let recorded: Vec<&str> = task.commands.iter().map(|c| c.command.as_str()).collect();
+        assert_eq!(recorded[0], "cat > temp.rs << 'EOF'…");
+        assert!(recorded[1].starts_with("sed -i '' '289c\\ xxx") && recorded[1].ends_with('…'), "{}", recorded[1]);
+        assert_eq!(recorded[1].chars().count(), COMMAND_KEPT + 1);
+        assert_eq!(recorded[2], "cargo build", "trailing blank lines aren't a cut");
+    }
+
+    #[test]
+    fn filters_on_the_end_are_left_out() {
+        let mut task = TaskRecord::new("x");
+        task.command("cargo clippy --all-targets 2>&1 | head -n 30", Some(0), "");
+        task.command(r#"cargo clippy --all-targets 2>&1 | grep -A 30 "a\|b""#, Some(0), "");
+        task.command("cargo test --quiet 2>&1 | tail -10", Some(101), "1 failed");
+        task.command("cargo clippy --all-targets", Some(1), "warning");
+        task.command("cargo test --quiet", Some(0), "");
+        task.command("make || grep x log", Some(2), "");
+        task.command("cargo build | grep error > errors", Some(0), "");
+        task.command("cargo run | sort", Some(0), "");
+        let recorded: Vec<(&str, Option<i32>)> = task.commands.iter().map(|c| (c.command.as_str(), c.exit_code)).collect();
+        assert_eq!(
+            recorded,
+            [
+                ("cargo clippy --all-targets", Some(1)),
+                ("cargo test --quiet", Some(0)),
+                ("make || grep x log", Some(2)),
+                ("cargo build | grep error > errors", Some(0)),
+                ("cargo run | sort", Some(0)),
+            ],
+            "a filtered run is the same command, the latest counting"
+        );
+        assert_eq!(without_filters("grep x a.rs | head"), "grep x a.rs");
+        assert_eq!(without_filters("| head"), "| head");
+    }
+
+    #[test]
+    fn a_leading_cd_is_left_out() {
+        let mut task = TaskRecord::new("x");
+        task.command("cd /Users/me/src/p && cargo clippy --all-targets", Some(0), "");
+        task.command("cd /p && cd sub && cargo build", Some(101), "error");
+        task.command("cargo clippy --all-targets", Some(1), "warning");
+        task.command("cd /p; make", Some(0), "");
+        task.command("cd\n/p && make", Some(0), "");
+        let recorded: Vec<(&str, Option<i32>)> = task.commands.iter().map(|c| (c.command.as_str(), c.exit_code)).collect();
+        assert_eq!(
+            recorded,
+            [("cargo build", Some(101)), ("cargo clippy --all-targets", Some(1)), ("cd /p; make", Some(0)), ("cd…", Some(0))],
+            "the same command with and without the cd is one command"
+        );
     }
 
     #[test]
@@ -343,7 +582,7 @@ mod tests {
         assert_eq!(
             task.plain(),
             "Created f0.rs (+1 −0), created f1.rs (+1 −0), created f2.rs (+1 −0), created f3.rs (+1 −0), 2 more. \
-             Ran 2 commands; `cargo run` failed."
+             Ran 1 command; `cargo run` failed."
         );
     }
 }
