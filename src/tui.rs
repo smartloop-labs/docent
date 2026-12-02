@@ -962,11 +962,11 @@ fn prose_lines(markdown: &str, width: u16) -> Vec<Line<'static>> {
     lines
 }
 
-/// Base16 Ocean Dark, the theme tui-markdown highlights code in: its
-/// background and plain text. Behind every code line, the colours read
-/// the same on a light terminal as on a dark one, and a block shows as one.
-const CODE_BG: Color = Color::Rgb(43, 48, 59);
-const CODE_FG: Color = Color::Rgb(192, 197, 206);
+/// A code block's background and plain text: the terminal's own, so code
+/// reads in the theme it's shown in, light or dark, as the prose does.
+/// Its syntax colors become the theme's too (`slot`).
+const CODE_BG: Color = Color::Reset;
+const CODE_FG: Color = Color::Reset;
 /// Columns a tab in code takes it to.
 const CODE_TAB: usize = 4;
 /// Columns of background either side of the code in a block.
@@ -994,9 +994,9 @@ fn code_lines(markdown: &str, width: u16) -> Vec<Line<'static>> {
                     column += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
                 }
             }
-            let mut style = span.style.bg(CODE_BG);
-            if style.fg.is_none() {
-                style = style.fg(CODE_FG);
+            let mut style = span.style.bg(CODE_BG).fg(span.style.fg.map_or(CODE_FG, slot));
+            if span.style.fg == Some(CODE_COMMENT) {
+                style = style.add_modifier(Modifier::DIM);
             }
             spans.push(Span::styled(text, style));
         }
@@ -1005,15 +1005,58 @@ fn code_lines(markdown: &str, width: u16) -> Vec<Line<'static>> {
     block_lines(rows, width)
 }
 
-/// Background of a line put in by a change, and of one taken out.
-const ADDED_BG: Color = Color::Rgb(31, 58, 43);
-const REMOVED_BG: Color = Color::Rgb(69, 37, 41);
+/// Base16 Ocean Dark's comment color: drawn as dim plain text, as the rest
+/// of Docent's faint text is. Its gray slot can't be trusted: Solarized
+/// Dark makes bright black the background itself.
+const CODE_COMMENT: Color = Color::Rgb(0x65, 0x73, 0x7e);
+
+/// The terminal slot for a color tui-markdown highlights code in, from
+/// Base16 Ocean Dark: its plain text and comments the terminal's,
+/// and each accent the slot nearest its hue, so the terminal's theme picks
+/// every shade. Named colors pass through.
+fn slot(color: Color) -> Color {
+    let Color::Rgb(r, g, b) = color else { return color };
+    match (r, g, b) {
+        (0xbf, 0x61, 0x6a) | (0xab, 0x79, 0x67) => return Color::Red,
+        (0xd0, 0x87, 0x70) | (0xeb, 0xcb, 0x8b) => return Color::Yellow,
+        (0xa3, 0xbe, 0x8c) => return Color::Green,
+        (0x96, 0xb5, 0xb4) => return Color::Cyan,
+        (0x8f, 0xa1, 0xb3) => return Color::Blue,
+        (0xb4, 0x8e, 0xad) => return Color::Magenta,
+        _ => {}
+    }
+    let (max, min) = (r.max(g).max(b) as f32, r.min(g).min(b) as f32);
+    if max == 0.0 || (max - min) / max < 0.25 {
+        return CODE_FG;
+    }
+    let (r, g, b) = (r as f32, g as f32, b as f32);
+    let hue = if max == r {
+        (60.0 * (g - b) / (max - min)).rem_euclid(360.0)
+    } else if max == g {
+        60.0 * (b - r) / (max - min) + 120.0
+    } else {
+        60.0 * (r - g) / (max - min) + 240.0
+    };
+    match hue as u32 {
+        0..12 | 330.. => Color::Red,
+        12..70 => Color::Yellow,
+        70..160 => Color::Green,
+        160..200 => Color::Cyan,
+        200..260 => Color::Blue,
+        _ => Color::Magenta,
+    }
+}
+
+/// Background of a line put in by a change, and of one taken out: the
+/// terminal's, with the line's text in the theme's green or red instead.
+const ADDED_BG: Color = Color::Reset;
+const REMOVED_BG: Color = Color::Reset;
 
 /// A file's change laid out as a block, the way opencode shows an edit:
 /// a line naming the file with what the change adds and removes, then
 /// each hunk under its `@@` header, every line numbered in the old and
-/// the new file, those put in on a green background and those taken out
-/// on a red one, with their sign ahead of them.
+/// the new file, those put in green and those taken out red, with their
+/// sign ahead of them.
 fn diff_lines(diff: &files::Diff, width: u16) -> Vec<Line<'static>> {
     use files::DiffLine;
     let mut head = vec![
@@ -1042,7 +1085,7 @@ fn diff_lines(diff: &files::Diff, width: u16) -> Vec<Line<'static>> {
         let text = if diff.created { format!("{} ", number(new)) } else { format!("{} {} ", number(old), number(new)) };
         Span::styled(text, Style::new().fg(CODE_FG).bg(bg).add_modifier(Modifier::DIM))
     };
-    let code = |text: &str, bg: Color| Span::styled(expand_tabs(text, CODE_TAB), Style::new().fg(CODE_FG).bg(bg));
+    let code = |text: &str, fg: Color, bg: Color| Span::styled(expand_tabs(text, CODE_TAB), Style::new().fg(fg).bg(bg));
     let rows: Vec<(Vec<Span<'static>>, Color)> = diff
         .lines
         .iter()
@@ -1052,13 +1095,13 @@ fn diff_lines(diff: &files::Diff, width: u16) -> Vec<Line<'static>> {
                 (vec![Span::styled(header, Style::new().fg(CODE_FG).bg(CODE_BG).add_modifier(Modifier::DIM))], CODE_BG)
             }
             DiffLine::Keep(old, new, text) => {
-                (vec![gutter(Some(*old), Some(*new), CODE_BG), Span::styled(" ", Style::new().bg(CODE_BG)), code(text, CODE_BG)], CODE_BG)
+                (vec![gutter(Some(*old), Some(*new), CODE_BG), Span::styled(" ", Style::new().bg(CODE_BG)), code(text, CODE_FG, CODE_BG)], CODE_BG)
             }
             DiffLine::Add(new, text) => (
                 vec![
                     gutter(None, Some(*new), ADDED_BG),
                     Span::styled("+", Style::new().fg(Color::Green).bg(ADDED_BG)),
-                    code(text, ADDED_BG),
+                    code(text, Color::Green, ADDED_BG),
                 ],
                 ADDED_BG,
             ),
@@ -1066,7 +1109,7 @@ fn diff_lines(diff: &files::Diff, width: u16) -> Vec<Line<'static>> {
                 vec![
                     gutter(Some(*old), None, REMOVED_BG),
                     Span::styled("-", Style::new().fg(Color::Red).bg(REMOVED_BG)),
-                    code(text, REMOVED_BG),
+                    code(text, Color::Red, REMOVED_BG),
                 ],
                 REMOVED_BG,
             ),
@@ -4990,7 +5033,7 @@ impl App {
     fn agent_mark(&self) -> Span<'static> {
         match self.agent.as_ref().map(|a| a.state.as_str()) {
             Some("healthy") => Span::styled("■", Style::new().fg(Color::Green)),
-            None | Some("indexing") => Span::styled(self.spinner(), Style::new().fg(pink())),
+            None | Some("indexing") => Span::styled(self.spinner(), Style::new().fg(accent())),
             Some(problem) => Span::styled(format!("■ {}", problem), Style::new().fg(Color::Red)),
         }
     }
@@ -5049,7 +5092,7 @@ impl App {
         // Styled per span: the rows are taken apart into spans below.
         let mut left: Vec<Line<'static>> = crate::BANNER
             .iter()
-            .map(|row| Line::from(Span::styled(*row, Style::new().fg(pink()))))
+            .map(|row| Line::from(Span::styled(*row, Style::new().fg(Color::Magenta))))
             .collect();
         left.push(Line::from(Span::styled("Frontier quality. Local first.", dim())));
         left.push(Line::from(Span::styled("by Smartloop · ? for shortcuts", dim())));
@@ -5159,7 +5202,7 @@ impl App {
             Entry::Error(text) => lines.push(error_line(text)),
             Entry::Summary(text) => {
                 lines.push(Line::from(vec![
-                    Span::styled("■ ", Style::new().fg(pink())),
+                    Span::styled("■ ", Style::new().fg(accent())),
                     Span::styled("Summary", Style::new().add_modifier(Modifier::BOLD)),
                 ]));
                 for line in prose_lines(text, reply_width(width)) {
@@ -5276,7 +5319,7 @@ impl App {
         let adopting = self.adopting() && self.input.is_empty();
         let asked = adopting || (self.asking() && self.input.is_empty());
         let rules = if shell {
-            Style::new().fg(pink())
+            Style::new().fg(accent())
         } else if asked {
             Style::new().fg(Color::Yellow)
         } else {
@@ -5299,7 +5342,7 @@ impl App {
         } else {
             "> "
         };
-        let mark = if asked { Color::Yellow } else { pink() };
+        let mark = if asked { Color::Yellow } else { accent() };
         let prompt = Span::styled(label, Style::new().fg(mark).bold());
         // A token or password shows as dots.
         let input = if self.secret() {
@@ -5361,7 +5404,7 @@ impl App {
     }
 
     /// `  /models     models: enable, disable, download`, one per matching
-    /// command, the highlighted one in pink. A table `width` wide: names in
+    /// command, the highlighted one in the accent color. A table `width` wide: names in
     /// a column as wide as the longest, descriptions wrapped under their
     /// own column. At most `HINT_ROWS` rows show, around the highlighted
     /// one.
@@ -5379,7 +5422,7 @@ impl App {
             .enumerate()
             .map(|(i, (name, what))| {
                 let (mark, style) = if i == at {
-                    ("› ", Style::new().fg(pink()).bold())
+                    ("› ", Style::new().fg(accent()).bold())
                 } else {
                     ("  ", dim())
                 };
@@ -5458,10 +5501,10 @@ impl App {
             };
             let chosen = selected == Some(i);
             let mark = if chosen { "› " } else { "  " };
-            let name = if chosen { Style::new().fg(pink()).bold() } else { key_style() };
+            let name = if chosen { Style::new().fg(accent()).bold() } else { key_style() };
             let show = crate::links::action(name, &format!("show/{}", job.id));
             lines.push(Line::from(vec![
-                Span::styled(mark, Style::new().fg(pink()).bold()),
+                Span::styled(mark, Style::new().fg(accent()).bold()),
                 Span::styled(format!("{} ", self.spinner()), dim()),
                 Span::styled(truncate(command, (area.width as usize).saturating_sub(30).max(10)), show),
                 Span::styled(format!(" ({}{})", format_duration(job.started.elapsed()), background), dim()),
@@ -5495,7 +5538,7 @@ impl App {
             hints.extend(key_hints(&[("enter", "sign in"), ("esc", "cancel")]));
         } else if self.input.starts_with('!') {
             // Shell mode, said as Claude Code says it, in the rules' color.
-            hints.push(Span::styled("! for shell mode", Style::new().fg(pink())));
+            hints.push(Span::styled("! for shell mode", Style::new().fg(accent())));
         } else if self.adopting() && self.input.is_empty() {
             hints.extend(key_hints(&[("enter", "make it a project"), ("esc", "just chat")]));
         } else if self.asking() && self.input.is_empty() {
@@ -5665,7 +5708,7 @@ impl App {
             // Its local copy: ● on disk, ↓ still to download; none for a
             // model only in the cloud.
             let icon = if downloading.is_some() {
-                Span::styled("↓ ", Style::new().fg(pink()))
+                Span::styled("↓ ", Style::new().fg(accent()))
             } else if !m.local {
                 Span::raw("  ")
             } else if m.downloaded {
@@ -5674,7 +5717,7 @@ impl App {
                 Span::styled("↓ ", dim())
             };
             let mut spans = vec![
-                Span::styled(if chosen { "› " } else { "  " }, Style::new().fg(pink()).bold()),
+                Span::styled(if chosen { "› " } else { "  " }, Style::new().fg(accent()).bold()),
                 icon,
                 Span::styled(pad(&name(m, label), name_w), look),
                 Span::styled(pad(size, size_w), look.remove_modifier(Modifier::BOLD)),
@@ -5691,7 +5734,7 @@ impl App {
                         }
                         _ => format!("downloading {}", self.spinner()),
                     },
-                    Style::new().fg(pink()),
+                    Style::new().fg(accent()),
                 ))
             } else if locked(m, signed_out) {
                 // Signed in but still locked: the plan, not the sign-in, is what's missing.
@@ -5843,14 +5886,14 @@ impl App {
             .map(|(i, s)| {
                 let chosen = i == selected;
                 let mut spans = vec![
-                    Span::styled(if chosen { "› " } else { "  " }, Style::new().fg(pink()).bold()),
+                    Span::styled(if chosen { "› " } else { "  " }, Style::new().fg(accent()).bold()),
                     Span::styled(
                         format!("{:<w$}", truncate(&s.name, name_width - 2), w = name_width),
-                        if chosen { Style::new().fg(pink()).bold() } else { Style::new() },
+                        if chosen { Style::new().fg(accent()).bold() } else { Style::new() },
                     ),
                 ];
                 let state = match s.state.as_str() {
-                    "provisioning" => Span::styled(format!("connecting {}", self.spinner()), Style::new().fg(pink())),
+                    "provisioning" => Span::styled(format!("connecting {}", self.spinner()), Style::new().fg(accent())),
                     "failed" => Span::styled("✗ failed", Style::new().fg(Color::Red)),
                     _ => Span::styled(
                         format!("✓ {} tool{}", s.tools, if s.tools == 1 { "" } else { "s" }),
@@ -5912,10 +5955,10 @@ impl App {
             .map(|(i, p)| {
                 let chosen = i == selected;
                 let mut spans = vec![
-                    Span::styled(if chosen { "› " } else { "  " }, Style::new().fg(pink()).bold()),
+                    Span::styled(if chosen { "› " } else { "  " }, Style::new().fg(accent()).bold()),
                     Span::styled(
                         format!("{:<w$}", truncate(&p.name, name_width - 2), w = name_width),
-                        if chosen { Style::new().fg(pink()).bold() } else { Style::new() },
+                        if chosen { Style::new().fg(accent()).bold() } else { Style::new() },
                     ),
                 ];
                 let state = match (current == Some(p.id.as_str()), p.system) {
@@ -5933,8 +5976,8 @@ impl App {
         for (i, label) in ["+ New project", "+ Import project"].into_iter().enumerate() {
             let chosen = selected == list.len() + i;
             lines.push(Line::from(vec![
-                Span::styled(if chosen { "› " } else { "  " }, Style::new().fg(pink()).bold()),
-                Span::styled(label, if chosen { Style::new().fg(pink()).bold() } else { dim() }),
+                Span::styled(if chosen { "› " } else { "  " }, Style::new().fg(accent()).bold()),
+                Span::styled(label, if chosen { Style::new().fg(accent()).bold() } else { dim() }),
             ]));
         }
         frame.render_widget(Paragraph::new(lines).block(block), area);
@@ -5985,7 +6028,7 @@ impl App {
                 } else if credits.low() {
                     Color::Yellow
                 } else {
-                    pink()
+                    accent()
                 };
                 head.push(Span::styled(progress::bar(fraction, USAGE_BAR), Style::new().fg(color)));
                 head.push(Span::styled(format!("  {} used", credits.percent()), key_style()));
@@ -6838,7 +6881,7 @@ fn setup_line(setup: &StepList) -> Line<'static> {
     if step.state == State::Failed {
         return Line::from(vec![Span::styled("✗ ", Style::new().fg(Color::Red)), Span::raw(step.label.clone())]);
     }
-    let mut spans = vec![Span::styled("■ ", Style::new().fg(pink())), Span::raw(step.label.clone())];
+    let mut spans = vec![Span::styled("■ ", Style::new().fg(accent())), Span::raw(step.label.clone())];
     if step.state == State::Active {
         match step.bytes {
             Some((done, total)) if total > 0 => spans.push(Span::styled(
@@ -7538,13 +7581,13 @@ fn dim() -> Style {
     Style::new().add_modifier(Modifier::DIM)
 }
 
-/// Smartloop brand pink (#e55d9c), in 24-bit color where the terminal
-/// supports it and the nearest 256-color shade elsewhere.
-fn pink() -> Color {
-    let truecolor = std::env::var("COLORTERM")
-        .map(|v| v.contains("truecolor") || v.contains("24bit"))
-        .unwrap_or(false);
-    if truecolor { Color::Rgb(229, 93, 156) } else { Color::Indexed(169) }
+/// The accent color: ANSI blue, so the terminal's theme picks its shade
+/// and it sits with the rest of the palette, light or dark. The DOCENT
+/// wordmark keeps to magenta, the slot nearest the brand's pink. Themes keep
+/// magenta pink or purple whatever their hue, but many put their own accent
+/// in the blue slot (Omarchy's Osaka Jade and Gruvbox, for two).
+fn accent() -> Color {
+    Color::Blue
 }
 
 /// `text` in lines at most `width` wide, broken between words; a word
@@ -7772,7 +7815,7 @@ mod tests {
     }
 
     #[test]
-    fn the_prompt_rules_turn_pink_while_a_bang_command_is_typed() {
+    fn the_prompt_rules_turn_accent_while_a_bang_command_is_typed() {
         let rule_colors = |app: &App| {
             let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
             terminal.draw(|f| app.draw(f)).unwrap();
@@ -7781,10 +7824,10 @@ mod tests {
         };
         let mut app = app();
         app.phase = Phase::Ready;
-        assert!(rule_colors(&app).iter().all(|&c| c != pink()));
+        assert!(rule_colors(&app).iter().all(|&c| c != accent()));
         app.input = "!ls".into();
         let colors = rule_colors(&app);
-        assert!(colors.len() >= 2 && colors.iter().rev().take(2).all(|&c| c == pink()), "{:?}", colors);
+        assert!(colors.len() >= 2 && colors.iter().rev().take(2).all(|&c| c == accent()), "{:?}", colors);
         // As in Claude Code's shell mode: `!` leads the prompt in the `>`'s
         // place, not twice over, and the footer says what mode this is.
         let text = screen(&app, 40, 12);
@@ -10965,6 +11008,21 @@ mod tests {
         assert!(!app.entries.iter().any(|e| matches!(e, Entry::Setup)));
         assert!(app.entries.iter().any(|e| matches!(e, Entry::Notice(n) if n == "Downloaded embeddings (417 MB)")));
         assert!(app.entries.iter().any(|e| matches!(e, Entry::Notice(n) if n.starts_with("Setup complete in "))));
+    }
+
+    #[test]
+    fn code_takes_the_terminals_colors() {
+        let lines = code_lines("```rust\n// note\nfn main() { let x = \"hi\"; 42 }\n```", 60);
+        let colors: Vec<Color> = lines.iter().flat_map(|l| &l.spans).flat_map(|s| [s.style.fg, s.style.bg]).flatten().collect();
+        assert!(!colors.iter().any(|c| matches!(c, Color::Rgb(..))), "{:?}", colors);
+        let dim = lines.iter().flat_map(|l| &l.spans).find(|s| s.content.contains("note")).expect("the comment");
+        assert!(dim.style.add_modifier.contains(Modifier::DIM) && dim.style.fg == Some(Color::Reset), "the comment is dim text: {:?}", dim);
+        assert!(!colors.contains(&Color::DarkGray), "no gray slot, which can be the background: {:?}", colors);
+        assert!(colors.iter().any(|c| *c != Color::Reset), "it's highlighted: {:?}", colors);
+        assert_eq!(slot(Color::Rgb(0xbf, 0x61, 0x6a)), Color::Red);
+        assert_eq!(slot(Color::Rgb(0x8f, 0xa1, 0xb3)), Color::Blue);
+        assert_eq!(slot(Color::Rgb(0xc0, 0xc5, 0xce)), Color::Reset);
+        assert_eq!(slot(Color::Rgb(40, 200, 60)), Color::Green);
     }
 
     #[test]
