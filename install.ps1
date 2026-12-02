@@ -29,7 +29,7 @@ $InstallDir = if ($env:SMARTLOOP_CLI_INSTALL_DIR) {
 # ANSI colors. Windows Terminal and PowerShell 7 render these; older consoles
 # on Windows 10+ do too once VT processing is on, which it is by default.
 $esc = [char]27
-$MUTED = "$esc[0;2m"; $PINK = "$esc[38;5;205m"; $GREEN = "$esc[1;32m"
+$MUTED = "$esc[0;2m"; $MAGENTA = "$esc[35m"; $GREEN = "$esc[1;32m"
 $BOLD = "$esc[1m"; $NC = "$esc[0m"
 
 function Write-Banner {
@@ -48,9 +48,9 @@ function Write-Banner {
     }
 
     Write-Host ""
-    Write-Host "$PINK$(& $render '#^^^< <^^^< <^^^^ #^^^^ #<  # ^^#^^')$NC"
-    Write-Host "$PINK$(& $render '#   # #   # #     #^^^  # ^<#   #')$NC  ${MUTED}by Smartloop${NC}"
-    Write-Host "$PINK$(& $render '^^^^   ^^^   ^^^^ ^^^^^ ^   ^   ^')$NC"
+    Write-Host "$MAGENTA$(& $render '#^^^< <^^^< <^^^^ #^^^^ #<  # ^^#^^')$NC"
+    Write-Host "$MAGENTA$(& $render '#   # #   # #     #^^^  # ^<#   #')$NC  ${MUTED}by Smartloop${NC}"
+    Write-Host "$MAGENTA$(& $render '^^^^   ^^^   ^^^^ ^^^^^ ^   ^   ^')$NC"
     Write-Host "${MUTED}Frontier quality. Local first.${NC}"
     Write-Host ""
     Write-Host "${MUTED}Version: ${NC}$Version"
