@@ -11,16 +11,18 @@ set -eu
 
 REPO="smartloop-ai/docent"
 
-# Colors, only when stdout is a terminal.
+# Colors, only when stdout is a terminal. Palette slots rather than fixed
+# shades, so the terminal's theme picks them, as it does for docent itself:
+# the wordmark in magenta, the slot nearest the brand pink.
 if [ -t 1 ]; then
     MUTED='\033[0;2m'
-    PINK='\033[38;5;205m'
+    MAGENTA='\033[35m'
     GREEN='\033[1;32m'
     RED='\033[0;31m'
     BOLD='\033[1m'
     NC='\033[0m'
 else
-    MUTED=''; PINK=''; GREEN=''; RED=''; BOLD=''; NC=''
+    MUTED=''; MAGENTA=''; GREEN=''; RED=''; BOLD=''; NC=''
 fi
 
 # dash's echo has no -e and prints it literally, so every message goes through
@@ -292,9 +294,9 @@ setup_path() {
 
 print_banner() {
     say ""
-    say "${PINK}█▀▀▀▄ ▄▀▀▀▄ ▄▀▀▀▀ █▀▀▀▀ █▄  █ ▀▀█▀▀${NC}"
-    say "${PINK}█   █ █   █ █     █▀▀▀  █ ▀▄█   █${NC}  ${MUTED}by Smartloop${NC}"
-    say "${PINK}▀▀▀▀   ▀▀▀   ▀▀▀▀ ▀▀▀▀▀ ▀   ▀   ▀${NC}"
+    say "${MAGENTA}█▀▀▀▄ ▄▀▀▀▄ ▄▀▀▀▀ █▀▀▀▀ █▄  █ ▀▀█▀▀${NC}"
+    say "${MAGENTA}█   █ █   █ █     █▀▀▀  █ ▀▄█   █${NC}  ${MUTED}by Smartloop${NC}"
+    say "${MAGENTA}▀▀▀▀   ▀▀▀   ▀▀▀▀ ▀▀▀▀▀ ▀   ▀   ▀${NC}"
     say "${MUTED}Frontier quality. Local first.${NC}"
     say ""
     say "${MUTED}Version: ${NC}${VERSION}"
