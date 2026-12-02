@@ -272,14 +272,16 @@ pub fn prepare(list: &mut dyn Steps, client: &Client, base_url: &str, local: boo
     }
     let running = agent_pid().is_some();
     let healthy = is_healthy(client, base_url);
-    // With the agent down, queue every step now so the whole list shows from
-    // the start; which setup steps have work to do is only known once the
-    // agent answers.
+    // On a first install, with the agent down, queue every step now so the
+    // whole list shows from the start; which setup steps have work to do is
+    // only known once the agent answers. Once a workspace exists they rarely
+    // do, so they show only when setup actually runs.
+    let first_install = find_workspace().is_none();
     let mut queued = None;
     if !healthy {
         let start = list.add(if running { "Wait for agent" } else { "Start agent" });
         list.set_detail(start, &port_detail(running));
-        queued = Some(queue_setup(list));
+        queued = first_install.then(|| queue_setup(list));
         if running {
             list.start(start);
             await_agent(list, start, client, None);
