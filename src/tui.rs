@@ -1195,6 +1195,34 @@ impl tui_markdown::StyleSheet for Markdown {
         dim()
     }
 
+    /// Inline code in the theme's cyan on the terminal's background, in
+    /// place of white on black, a dark chip on a light theme.
+    fn code(&self) -> Style {
+        Style::new().fg(Color::Cyan)
+    }
+
+    /// Headings in the accent and the terminal's text, bold, in place of
+    /// a cyan background and the bright cyan slot, which some themes make
+    /// a gray (Solarized).
+    fn heading(&self, level: u8) -> Style {
+        match level {
+            1 => Style::new().fg(accent()).bold().underlined(),
+            2 => Style::new().fg(accent()).bold(),
+            3 => Style::new().bold(),
+            _ => Style::new().bold().italic(),
+        }
+    }
+
+    /// List bullets in the accent, in place of the bright blue slot.
+    fn list_marker(&self) -> Style {
+        Style::new().fg(accent())
+    }
+
+    /// Front matter in yellow, in place of the bright yellow slot.
+    fn metadata_block(&self) -> Style {
+        Style::new().fg(Color::Yellow)
+    }
+
     /// The ``` drawn above and below a code block by default; none drops
     /// both lines.
     fn code_block_fence(&self) -> &str {
@@ -11008,6 +11036,25 @@ mod tests {
         assert!(!app.entries.iter().any(|e| matches!(e, Entry::Setup)));
         assert!(app.entries.iter().any(|e| matches!(e, Entry::Notice(n) if n == "Downloaded embeddings (417 MB)")));
         assert!(app.entries.iter().any(|e| matches!(e, Entry::Notice(n) if n.starts_with("Setup complete in "))));
+    }
+
+    #[test]
+    fn prose_keeps_to_the_slots_every_theme_sets() {
+        let lines = prose_lines("# Title\n\n## Part\n\n### Step\n\n#### Note\n\n- a `call()` here\n- [a link](https://example.com)\n\n> quoted", 60);
+        let colors: Vec<Color> = lines.iter().flat_map(|l| &l.spans).flat_map(|s| [s.style.fg, s.style.bg]).flatten().collect();
+        // Black, white and the grays and bright slots vary most between
+        // themes: Solarized makes them grays, its bright black the
+        // background itself, and a light theme's white vanishes.
+        let shaky = |c: &Color| {
+            matches!(
+                c,
+                Color::Black | Color::White | Color::Gray | Color::DarkGray | Color::Rgb(..) | Color::Indexed(_)
+                    | Color::LightRed | Color::LightGreen | Color::LightYellow | Color::LightBlue | Color::LightMagenta | Color::LightCyan
+            )
+        };
+        assert!(!colors.iter().any(shaky), "{:?}", colors);
+        let call = lines.iter().flat_map(|l| &l.spans).find(|s| s.content.contains("call()")).expect("inline code");
+        assert_eq!((call.style.fg, call.style.bg), (Some(Color::Cyan), None), "{:?}", call);
     }
 
     #[test]
