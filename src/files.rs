@@ -1439,8 +1439,11 @@ fn blocks_of(reply: &str, ended: bool) -> Vec<Block> {
         };
         // Search/replace pairs, not the file whole: an edit block.
         if body.iter().any(|l| is_search(l)) {
+            // Its closing fence left off, as small models do, it's done all
+            // the same when the reply ended and its last pair is whole.
+            let whole = ended && body.iter().rev().find(|l| is_search(l) || is_divider(l) || is_replace(l)).is_some_and(|l| is_replace(l));
             let file = File { path, content: String::new() };
-            blocks.push(Block { file, fence: at, end: i, append: false, closed: close.is_some(), edit: Some(edits(&body)) });
+            blocks.push(Block { file, fence: at, end: i, append: false, closed: close.is_some() || whole, edit: Some(edits(&body)) });
             continue;
         }
         // A block marked `edit` is never the file whole, markers or not.
@@ -2790,6 +2793,32 @@ mod tests {
         // A line of the file that only looks numbered is found as it is.
         let found = extract_with(&edit("12:30 lunch", "13:00 lunch"), true, |_| Some("9:00 standup\n12:30 lunch\n".into()));
         assert_eq!(found.files[0].content, "9:00 standup\n13:00 lunch\n");
+    }
+
+    #[test]
+    fn an_edit_block_left_open_at_a_finished_reply_applies() {
+        let file = "const speed = 3;\n\nfunction tick(x) {\n  return x + speed;\n}\n";
+        let pair = "```edit app.js\n<<<<<<< SEARCH\nconst speed = 3;\n=======\nconst speed = 5;\n>>>>>>> REPLACE\n";
+        let want = "const speed = 5;\n\nfunction tick(x) {\n  return x + speed;\n}\n";
+        // Its last pair whole, only its closing fence left off, as small
+        // models write it: the reply ended, so nothing's missing.
+        let found = extract_with(pair, true, |_| Some(file.into()));
+        assert!(found.cut.is_empty() && found.failed.is_empty(), "{:?} {:?}", found.cut, found.failed);
+        assert_eq!(found.files[0].content, want);
+        // So with lines after it the pairs don't take in.
+        let trailing = format!("{pair}\n    return x + speed;\n}}\n");
+        let found = extract_with(&trailing, true, |_| Some(file.into()));
+        assert!(found.cut.is_empty(), "{:?}", found.cut);
+        assert_eq!(found.files[0].content, want);
+        // Stopped at the output limit, it may be missing pairs: not made.
+        let found = extract_with(pair, false, |_| Some(file.into()));
+        assert_eq!(found.cut, ["app.js"]);
+        assert!(found.files.is_empty());
+        // Nor is one whose last pair has no REPLACE line.
+        let open = "```edit app.js\n<<<<<<< SEARCH\nconst speed = 3;\n=======\nconst speed = 5;\n";
+        let found = extract_with(open, true, |_| Some(file.into()));
+        assert_eq!(found.cut, ["app.js"]);
+        assert!(found.files.is_empty());
     }
 
     #[test]
