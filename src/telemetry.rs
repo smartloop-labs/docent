@@ -99,6 +99,9 @@ pub struct Telemetry {
     sequence: AtomicU64,
     sessions: Counter<u64>,
     tokens: Counter<u64>,
+    lines: Counter<u64>,
+    commits: Counter<u64>,
+    active: Counter<f64>,
 }
 
 static TELEMETRY: OnceLock<Telemetry> = OnceLock::new();
@@ -161,6 +164,27 @@ pub fn tool_decision(tool: &str, accepted: bool, source: &'static str) {
 pub fn tool_result(tool: &str, error: Option<&str>, duration: Duration) {
     if let Some(telemetry) = TELEMETRY.get() {
         telemetry.tool_result(tool, error, duration);
+    }
+}
+
+/// A reply changed files by `added` and `removed` lines.
+pub fn lines_changed(added: usize, removed: usize) {
+    if let Some(telemetry) = TELEMETRY.get() {
+        telemetry.lines_changed(added, removed);
+    }
+}
+
+/// A command made `count` git commits.
+pub fn commits(count: usize) {
+    if let Some(telemetry) = TELEMETRY.get() {
+        telemetry.commits(count);
+    }
+}
+
+/// The agent spent `duration` answering a turn.
+pub fn active(duration: Duration) {
+    if let Some(telemetry) = TELEMETRY.get() {
+        telemetry.active(duration);
     }
 }
 
@@ -239,6 +263,16 @@ impl Telemetry {
                 .u64_counter("docent.token.usage")
                 .with_description("Tokens used, by type")
                 .with_unit("tokens")
+                .build(),
+            lines: meter
+                .u64_counter("docent.lines_of_code.count")
+                .with_description("Lines of code added and removed")
+                .build(),
+            commits: meter.u64_counter("docent.commit.count").with_description("Git commits made").build(),
+            active: meter
+                .f64_counter("docent.active_time.total")
+                .with_description("Time spent answering")
+                .with_unit("s")
                 .build(),
             meters,
             loggers,
@@ -339,6 +373,24 @@ impl Telemetry {
             attributes.push(("error", error.to_string().into()));
         }
         self.event("tool_result", attributes);
+    }
+
+    pub fn lines_changed(&self, added: usize, removed: usize) {
+        for (kind, count) in [("added", added), ("removed", removed)] {
+            if count > 0 {
+                self.lines.add(count as u64, &self.attributes([KeyValue::new("type", kind)]));
+            }
+        }
+    }
+
+    pub fn commits(&self, count: usize) {
+        if count > 0 {
+            self.commits.add(count as u64, &self.attributes([]));
+        }
+    }
+
+    pub fn active(&self, duration: Duration) {
+        self.active.add(duration.as_secs_f64(), &self.attributes([KeyValue::new("type", "cli")]));
     }
 
     pub fn session_started(&self, id: &str) {
@@ -656,6 +708,27 @@ pub(crate) mod tests {
         assert_eq!(result["tool_name"], "bash");
         assert_eq!(result["success"], false);
         assert_eq!(result["error"], "exited with 2");
+    }
+
+    #[test]
+    fn lines_commits_and_active_time_are_counted() {
+        let collector = Collector::start();
+        let telemetry = collector.telemetry(collector.config());
+        telemetry.session_started("cli-4");
+        telemetry.lines_changed(12, 0);
+        telemetry.commits(1);
+        telemetry.active(Duration::from_millis(2500));
+        telemetry.shutdown(Duration::from_secs(5));
+
+        let points = collector.points();
+        let point = |name: &str| points.iter().find(|(n, _, _)| n == name).unwrap_or_else(|| panic!("{name}: {points:?}"));
+        let lines = point("docent.lines_of_code.count");
+        assert_eq!((lines.1, &lines.2["type"]), (12.0, &Value::from("added")));
+        assert!(!points.iter().any(|(n, _, a)| n == "docent.lines_of_code.count" && a["type"] == "removed"));
+        assert_eq!(point("docent.commit.count").1, 1.0);
+        let active = point("docent.active_time.total");
+        assert_eq!((active.1, &active.2["type"]), (2.5, &Value::from("cli")));
+        assert!(points.iter().all(|(_, _, a)| a["session.id"] == "cli-4"));
     }
 
     #[test]

@@ -2452,6 +2452,7 @@ impl App {
         for (path, created, added, removed) in reported {
             let what = if created { "created" } else { "updated" };
             self.entries.push(Entry::Notice(format!("  {} {} (+{} −{})", what, path, added, removed)));
+            crate::telemetry::lines_changed(added, removed);
             if let Some(task) = &mut self.task {
                 task.file(path, created, added, removed);
             }
@@ -3081,6 +3082,12 @@ impl App {
         {
             let error = (ended.failed() || ended == Ended::Stopped).then(|| ended.describe());
             crate::telemetry::tool_result(chat::TOOL_NAME, error.as_deref(), job.started.elapsed());
+            // The agent's commits carry docent's trailer (see co_authored).
+            if error.is_none()
+                && let Some(shell) = self.shell_of(id)
+            {
+                crate::telemetry::commits(shell.command.matches(CO_AUTHOR).count());
+            }
         }
         if let Some(ended) = ended
             && let Some(command) = self.shell_of(id).map(|s| s.command.clone())
@@ -3298,6 +3305,7 @@ impl App {
                     if let Some(Entry::Reply(reply)) = self.entries.get_mut(turn.entry) {
                     match result {
                         Ok(stats) => {
+                            crate::telemetry::active(stats.elapsed);
                             self.task_tokens += stats.tokens;
                             reply.stats = Some(stats);
                             if let Some(task) = &mut self.task {
