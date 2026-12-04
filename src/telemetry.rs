@@ -11,15 +11,17 @@
 //! on the exporter's own thread, never the UI's, and shutdown waits only a
 //! moment for the last batch.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use opentelemetry::KeyValue;
+use opentelemetry::logs::{AnyValue, LogRecord as _, Logger as _, LoggerProvider as _};
 use opentelemetry::metrics::{Counter, MeterProvider as _};
 use opentelemetry_otlp::{Protocol, WithExportConfig};
 use opentelemetry_sdk::Resource;
-use opentelemetry_sdk::logs::{BatchConfigBuilder, BatchLogProcessor, SdkLoggerProvider};
+use opentelemetry_sdk::logs::{BatchConfigBuilder, BatchLogProcessor, SdkLogger, SdkLoggerProvider};
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
 
 /// The switch: telemetry is opt-in, like Claude Code's
@@ -90,8 +92,12 @@ impl Config {
 pub struct Telemetry {
     meters: Option<SdkMeterProvider>,
     loggers: Option<SdkLoggerProvider>,
+    logger: Option<SdkLogger>,
     session: Mutex<String>,
+    /// Orders events, which can share a timestamp.
+    sequence: AtomicU64,
     sessions: Counter<u64>,
+    tokens: Counter<u64>,
 }
 
 static TELEMETRY: OnceLock<Telemetry> = OnceLock::new();
@@ -116,6 +122,21 @@ pub fn init() -> Vec<String> {
 pub fn shutdown() {
     if let Some(telemetry) = TELEMETRY.get() {
         telemetry.shutdown(SHUTDOWN_WAIT);
+    }
+}
+
+/// A model call answered: its tokens by type, and an `api_request` event.
+/// `model` names the model when the agent reported no usage.
+pub fn api_request(model: &str, usage: Option<&crate::chat::Usage>, duration: Duration) {
+    if let Some(telemetry) = TELEMETRY.get() {
+        telemetry.api_request(model, usage, duration);
+    }
+}
+
+/// A model call failed: an `api_error` event.
+pub fn api_error(model: &str, error: &str, status: Option<u16>, attempt: u32, duration: Duration) {
+    if let Some(telemetry) = TELEMETRY.get() {
+        telemetry.api_error(model, error, status, attempt, duration);
     }
 }
 
@@ -183,15 +204,23 @@ impl Telemetry {
                 Some(SdkLoggerProvider::builder().with_resource(resource).with_log_processor(processor).build())
             }
         };
+        let logger = loggers.as_ref().map(|provider| provider.logger(SCOPE));
         let meter = match &meters {
             Some(provider) => provider.meter(SCOPE),
             None => opentelemetry::global::meter_provider().meter(SCOPE),
         };
         Ok(Telemetry {
             sessions: meter.u64_counter("docent.session.count").with_description("Sessions started").build(),
+            tokens: meter
+                .u64_counter("docent.token.usage")
+                .with_description("Tokens used, by type")
+                .with_unit("tokens")
+                .build(),
             meters,
             loggers,
+            logger,
             session: Mutex::new(String::new()),
+            sequence: AtomicU64::new(0),
         })
     }
 
@@ -200,6 +229,63 @@ impl Telemetry {
         let mut attributes = vec![KeyValue::new("session.id", self.session.lock().map(|s| s.clone()).unwrap_or_default())];
         attributes.extend(extra);
         attributes
+    }
+
+    /// Emit the event `name`: `docent.<name>` in the body and the bare name
+    /// in `event.name`, as Claude Code does, with `attributes`.
+    fn event(&self, name: &'static str, attributes: Vec<(&'static str, AnyValue)>) {
+        let Some(logger) = &self.logger else { return };
+        let mut record = logger.create_log_record();
+        let now = SystemTime::now();
+        record.set_event_name(name);
+        record.set_timestamp(now);
+        record.set_observed_timestamp(now);
+        record.set_body(AnyValue::from(format!("docent.{name}")));
+        record.add_attribute("event.name", name);
+        record.add_attribute("event.sequence", self.sequence.fetch_add(1, Ordering::Relaxed) as i64);
+        record.add_attribute("session.id", self.session.lock().map(|s| s.clone()).unwrap_or_default());
+        record.add_attributes(attributes);
+        logger.emit(record);
+    }
+
+    pub fn api_request(&self, model: &str, usage: Option<&crate::chat::Usage>, duration: Duration) {
+        let usage = usage.cloned().unwrap_or_default();
+        let model = if usage.model.is_empty() { model.to_string() } else { usage.model.clone() };
+        for (kind, count) in [
+            ("input", usage.input),
+            ("output", usage.output),
+            ("cacheRead", usage.cache_read),
+            ("cacheCreation", usage.cache_creation),
+        ] {
+            if count > 0 {
+                let attributes = self.attributes([KeyValue::new("type", kind), KeyValue::new("model", model.clone())]);
+                self.tokens.add(count, &attributes);
+            }
+        }
+        self.event(
+            "api_request",
+            vec![
+                ("model", model.into()),
+                ("duration_ms", (duration.as_millis() as i64).into()),
+                ("input_tokens", (usage.input as i64).into()),
+                ("output_tokens", (usage.output as i64).into()),
+                ("cache_read_tokens", (usage.cache_read as i64).into()),
+                ("cache_creation_tokens", (usage.cache_creation as i64).into()),
+            ],
+        );
+    }
+
+    pub fn api_error(&self, model: &str, error: &str, status: Option<u16>, attempt: u32, duration: Duration) {
+        let mut attributes = vec![
+            ("model", model.to_string().into()),
+            ("error", error.to_string().into()),
+            ("attempt", i64::from(attempt).into()),
+            ("duration_ms", (duration.as_millis() as i64).into()),
+        ];
+        if let Some(status) = status {
+            attributes.push(("status_code", i64::from(status).into()));
+        }
+        self.event("api_error", attributes);
     }
 
     pub fn session_started(&self, id: &str) {
@@ -372,6 +458,21 @@ pub(crate) mod tests {
             points
         }
 
+        /// Every log record received: body, `event.name` and attributes.
+        pub fn events(&self) -> Vec<(String, HashMap<String, Value>)> {
+            let mut events = Vec::new();
+            for (path, body) in self.received.lock().unwrap().iter() {
+                if path != "/v1/logs" {
+                    continue;
+                }
+                for record in pointers(body, "/resourceLogs", "/scopeLogs", "/logRecords") {
+                    let text = record.pointer("/body/stringValue").and_then(Value::as_str).unwrap_or_default();
+                    events.push((text.to_string(), attributes(&record["attributes"])));
+                }
+            }
+            events
+        }
+
         /// The resource attributes of the first export.
         pub fn resource(&self) -> HashMap<String, Value> {
             let received = self.received.lock().unwrap();
@@ -416,6 +517,57 @@ pub(crate) mod tests {
         assert_eq!(resource["service.name"], "docent");
         assert_eq!(resource["service.version"], env!("CARGO_PKG_VERSION"));
         assert!(resource.contains_key("process.pid"));
+    }
+
+    #[test]
+    fn a_model_call_reports_its_tokens_by_type_and_an_event() {
+        let collector = Collector::start();
+        let telemetry = collector.telemetry(collector.config());
+        telemetry.session_started("cli-3");
+        let usage = crate::chat::Usage { model: "kimi-k2".into(), input: 900, output: 12, cache_read: 800, cache_creation: 0 };
+
+        telemetry.api_request("ignored", Some(&usage), Duration::from_millis(1500));
+        telemetry.shutdown(Duration::from_secs(5));
+
+        let tokens: HashMap<String, f64> = collector
+            .points()
+            .into_iter()
+            .filter(|(name, _, _)| name == "docent.token.usage")
+            .map(|(_, value, attributes)| {
+                assert_eq!(attributes["model"], "kimi-k2");
+                assert_eq!(attributes["session.id"], "cli-3");
+                (attributes["type"].as_str().unwrap().to_string(), value)
+            })
+            .collect();
+        assert_eq!(tokens, HashMap::from([("input".into(), 900.0), ("output".into(), 12.0), ("cacheRead".into(), 800.0)]));
+
+        let events = collector.events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        let (body, attributes) = &events[0];
+        assert_eq!(body, "docent.api_request");
+        assert_eq!(attributes["event.name"], "api_request");
+        assert_eq!(attributes["session.id"], "cli-3");
+        assert_eq!(attributes["model"], "kimi-k2");
+        assert_eq!(attributes["duration_ms"], "1500");
+        assert_eq!(attributes["cache_read_tokens"], "800");
+    }
+
+    #[test]
+    fn a_failed_call_is_an_api_error_event() {
+        let collector = Collector::start();
+        let telemetry = collector.telemetry(collector.config());
+
+        telemetry.api_error("kimi-k2", "Failed to run: 503", Some(503), 2, Duration::from_millis(40));
+        telemetry.shutdown(Duration::from_secs(5));
+
+        let events = collector.events();
+        let (body, attributes) = &events[0];
+        assert_eq!(body, "docent.api_error");
+        assert_eq!(attributes["event.name"], "api_error");
+        assert_eq!(attributes["status_code"], "503");
+        assert_eq!(attributes["attempt"], "2");
+        assert_eq!(attributes["error"], "Failed to run: 503");
+        assert!(collector.points().iter().all(|(name, _, _)| name != "docent.token.usage"));
     }
 
     #[test]

@@ -3785,7 +3785,7 @@ impl App {
             }
             ChatEvent::Status { step, message } => {
                 if step == "model"
-                    && let Some(name) = selected_model(&message)
+                    && let Some(name) = chat::selected_model(&message)
                 {
                     // Fields, not model_label(): turn and reply hold self.
                     reply.model = Some(self.model_labels.get(&name).cloned().unwrap_or(name));
@@ -6447,11 +6447,6 @@ fn model_nudge(models: &[ModelRow]) -> Option<String> {
         ),
         None => "No models enabled yet: pick at least one · /models (ctrl+o)".to_string(),
     })
-}
-
-fn selected_model(message: &str) -> Option<String> {
-    let name = message.strip_prefix("Selected ")?.split_whitespace().next()?;
-    Some(name.to_string())
 }
 
 /// Lines of output a `!command` shows, from its end; the agent gets more.
