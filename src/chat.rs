@@ -416,7 +416,7 @@ async fn stream_turn_once(
     // The model the agent picked, for a failure that comes before its usage.
     let mut model = String::new();
     let failed = |model: &str, message: String, status: Option<u16>, shown: u64| {
-        crate::telemetry::api_error(model, &message, status, attempt, started.elapsed());
+        crate::telemetry::api_error(model, None, &message, status, attempt, started.elapsed());
         (message, shown)
     };
     let mut stream = client
@@ -490,7 +490,7 @@ async fn stream_turn_once(
         on(ChatEvent::ToolCalls(calls.finish()));
     }
     match reported {
-        Some(error) => crate::telemetry::api_error(&model, &error, None, attempt, started.elapsed()),
+        Some(error) => crate::telemetry::api_error(&model, usage.as_ref(), &error, None, attempt, started.elapsed()),
         None => crate::telemetry::api_request(&model, usage.as_ref(), started.elapsed()),
     }
 

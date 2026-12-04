@@ -155,9 +155,20 @@ pub fn api_request(model: &str, usage: Option<&crate::chat::Usage>, duration: Du
     }
 }
 
-/// A model call failed: an `api_error` event.
-pub fn api_error(model: &str, error: &str, status: Option<u16>, attempt: u32, duration: Duration) {
+/// A model call failed: an `api_error` event, and the tokens it reported
+/// using before it did, which were spent all the same.
+pub fn api_error(
+    model: &str,
+    usage: Option<&crate::chat::Usage>,
+    error: &str,
+    status: Option<u16>,
+    attempt: u32,
+    duration: Duration,
+) {
     if let Some(telemetry) = TELEMETRY.get() {
+        if let Some(usage) = usage {
+            telemetry.count_tokens(model, usage);
+        }
         telemetry.api_error(model, error, status, attempt, duration);
     }
 }
@@ -330,9 +341,10 @@ impl Telemetry {
         logger.emit(record);
     }
 
-    pub fn api_request(&self, model: &str, usage: Option<&crate::chat::Usage>, duration: Duration) {
-        let usage = usage.cloned().unwrap_or_default();
-        let model = if usage.model.is_empty() { model.to_string() } else { usage.model.clone() };
+    /// Add `usage` to `docent.token.usage`, by type, under its model or,
+    /// when it names none, `model`.
+    fn count_tokens(&self, model: &str, usage: &crate::chat::Usage) {
+        let model = if usage.model.is_empty() { model } else { usage.model.as_str() };
         for (kind, count) in [
             ("input", usage.input),
             ("output", usage.output),
@@ -340,10 +352,16 @@ impl Telemetry {
             ("cacheCreation", usage.cache_creation),
         ] {
             if count > 0 {
-                let attributes = self.attributes([KeyValue::new("type", kind), KeyValue::new("model", model.clone())]);
+                let attributes = self.attributes([KeyValue::new("type", kind), KeyValue::new("model", model.to_string())]);
                 self.tokens.add(count, &attributes);
             }
         }
+    }
+
+    pub fn api_request(&self, model: &str, usage: Option<&crate::chat::Usage>, duration: Duration) {
+        let usage = usage.cloned().unwrap_or_default();
+        self.count_tokens(model, &usage);
+        let model = if usage.model.is_empty() { model.to_string() } else { usage.model.clone() };
         self.event(
             "api_request",
             vec![
@@ -770,6 +788,20 @@ pub(crate) mod tests {
         assert!(!points.is_empty());
         assert!(points.iter().all(|(_, _, a)| !a.contains_key("session.id")), "{points:?}");
         assert_eq!(collector.events()[0].1["session.id"], "cli-5");
+    }
+
+    #[test]
+    fn tokens_a_failed_call_used_are_still_counted() {
+        let collector = Collector::start();
+        let telemetry = collector.telemetry(collector.config());
+        let usage = crate::chat::Usage { model: "kimi-k2".into(), input: 300, output: 40, ..Default::default() };
+        telemetry.count_tokens("", &usage);
+        telemetry.api_error("kimi-k2", "The model stopped answering.", None, 1, Duration::from_millis(900));
+        telemetry.shutdown(Duration::from_secs(5));
+
+        let tokens: f64 = collector.points().iter().filter(|(n, _, _)| n == "docent.token.usage").map(|(_, v, _)| v).sum();
+        assert_eq!(tokens, 340.0);
+        assert_eq!(collector.events()[0].0, "docent.api_error");
     }
 
     #[test]
