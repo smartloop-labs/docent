@@ -1,0 +1,434 @@
+//! OpenTelemetry metrics and events, the way Claude Code exports them.
+//!
+//! Off unless `DOCENT_ENABLE_TELEMETRY=1`; everything else is the standard
+//! `OTEL_*` variables, read by the OTel SDK: exporters, protocol
+//! (`http/protobuf` by default, or `http/json`), endpoint, headers, timeout,
+//! export intervals and metric temporality (delta by default, as Claude's).
+//! Every signal carries `session.id`; the resource names the service
+//! `docent`, with its version and process id.
+//!
+//! Export is best effort: an unreachable collector costs a failed request
+//! on the exporter's own thread, never the UI's, and shutdown waits only a
+//! moment for the last batch.
+
+use std::sync::{Mutex, OnceLock};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use opentelemetry::KeyValue;
+use opentelemetry::metrics::{Counter, MeterProvider as _};
+use opentelemetry_otlp::{Protocol, WithExportConfig};
+use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::logs::{BatchConfigBuilder, BatchLogProcessor, SdkLoggerProvider};
+use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
+
+/// The switch: telemetry is opt-in, like Claude Code's
+/// `CLAUDE_CODE_ENABLE_TELEMETRY`.
+pub const ENABLE: &str = "DOCENT_ENABLE_TELEMETRY";
+/// The instrumentation scope every signal is reported under.
+const SCOPE: &str = "docent";
+/// How long shutdown waits for the last export.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+
+/// What the environment asks for.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Config {
+    pub metrics: Option<Signal>,
+    pub logs: Option<Signal>,
+    /// `OTEL_LOG_USER_PROMPTS=1`: events carry the prompt text itself.
+    pub log_prompts: bool,
+    /// `OTEL_LOGS_EXPORT_INTERVAL`, in place of the SDK's batch delay.
+    pub logs_interval: Option<Duration>,
+}
+
+/// One signal's exporter settings beyond what the SDK reads itself.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Signal {
+    /// Set when no `OTEL_*_PROTOCOL` names one: the spec's default,
+    /// `http/protobuf`, rather than the SDK's pick by feature.
+    pub protocol: Option<Protocol>,
+}
+
+impl Config {
+    /// The config `var` describes, or none when telemetry is off, with a
+    /// note for each setting that can't be honoured.
+    pub fn from_env(var: impl Fn(&str) -> Option<String>) -> (Option<Config>, Vec<String>) {
+        let mut notes = Vec::new();
+        let on = |name: &str| var(name).is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "True"));
+        if !on(ENABLE) {
+            return (None, notes);
+        }
+        let mut signal = |exporter: &str, protocol: &str| -> Option<Signal> {
+            // The spec's default exporter is `otlp`.
+            let exporters = var(exporter).unwrap_or_else(|| "otlp".to_string());
+            let exporters: Vec<&str> = exporters.split(',').map(str::trim).filter(|e| !e.is_empty()).collect();
+            if !exporters.contains(&"otlp") {
+                if let Some(other) = exporters.iter().find(|e| **e != "none") {
+                    notes.push(format!("{exporter}={other} isn't supported; only otlp is"));
+                }
+                return None;
+            }
+            match var(protocol).or_else(|| var("OTEL_EXPORTER_OTLP_PROTOCOL")).map(|p| p.trim().to_ascii_lowercase()) {
+                None => Some(Signal { protocol: Some(Protocol::HttpBinary) }),
+                Some(p) if p == "http/protobuf" || p == "http/json" => Some(Signal::default()),
+                Some(p) => {
+                    notes.push(format!("OTLP protocol {p} isn't supported; use http/protobuf or http/json"));
+                    None
+                }
+            }
+        };
+        let metrics = signal("OTEL_METRICS_EXPORTER", "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL");
+        let logs = signal("OTEL_LOGS_EXPORTER", "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL");
+        let logs_interval =
+            var("OTEL_LOGS_EXPORT_INTERVAL").and_then(|ms| ms.trim().parse().ok()).map(Duration::from_millis);
+        let config = Config { metrics, logs, log_prompts: on("OTEL_LOG_USER_PROMPTS"), logs_interval };
+        (Some(config), notes)
+    }
+}
+
+/// The exporters and the instruments recorded through them.
+pub struct Telemetry {
+    meters: Option<SdkMeterProvider>,
+    loggers: Option<SdkLoggerProvider>,
+    session: Mutex<String>,
+    sessions: Counter<u64>,
+}
+
+static TELEMETRY: OnceLock<Telemetry> = OnceLock::new();
+
+/// Start exporting as the environment asks, returning a note for each
+/// setting that can't be honoured or exporter that couldn't be built.
+/// Call once, before any thread or async runtime starts.
+pub fn init() -> Vec<String> {
+    let (config, mut notes) = Config::from_env(|name| std::env::var(name).ok());
+    if let Some(config) = config {
+        match Telemetry::new(&config) {
+            Ok(telemetry) => {
+                let _ = TELEMETRY.set(telemetry);
+            }
+            Err(e) => notes.push(format!("telemetry is off: {e}")),
+        }
+    }
+    notes
+}
+
+/// Export what's left and stop, waiting at most a moment.
+pub fn shutdown() {
+    if let Some(telemetry) = TELEMETRY.get() {
+        telemetry.shutdown(SHUTDOWN_WAIT);
+    }
+}
+
+/// A new conversation started under `id`: later signals carry it.
+pub fn session_started(id: &str) {
+    if let Some(telemetry) = TELEMETRY.get() {
+        telemetry.session_started(id);
+    }
+}
+
+impl Telemetry {
+    /// Exporters as `config` and the `OTEL_*` variables say.
+    pub fn new(config: &Config) -> Result<Telemetry, String> {
+        Telemetry::build(config, None)
+    }
+
+    /// [`Telemetry::new`], sending to the collector at `endpoint` rather
+    /// than where `OTEL_EXPORTER_OTLP_ENDPOINT` says.
+    fn build(config: &Config, endpoint: Option<&str>) -> Result<Telemetry, String> {
+        let resource = Resource::builder()
+            .with_service_name(SCOPE)
+            .with_attributes([
+                KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
+                KeyValue::new("process.pid", i64::from(std::process::id())),
+                KeyValue::new("os.type", std::env::consts::OS),
+                KeyValue::new("host.arch", std::env::consts::ARCH),
+            ])
+            .build();
+        let meters = match &config.metrics {
+            None => None,
+            Some(signal) => {
+                let mut exporter = opentelemetry_otlp::MetricExporter::builder().with_http();
+                if let Some(protocol) = signal.protocol {
+                    exporter = exporter.with_protocol(protocol);
+                }
+                if let Some(endpoint) = endpoint {
+                    exporter = exporter.with_endpoint(format!("{endpoint}/v1/metrics"));
+                }
+                // Delta, as Claude Code's are, unless the environment asks
+                // for another.
+                if std::env::var_os("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE").is_none() {
+                    exporter = exporter.with_temporality(Temporality::Delta);
+                }
+                let exporter = exporter.build().map_err(|e| e.to_string())?;
+                let reader = PeriodicReader::builder(exporter).build();
+                Some(SdkMeterProvider::builder().with_resource(resource.clone()).with_reader(reader).build())
+            }
+        };
+        let loggers = match &config.logs {
+            None => None,
+            Some(signal) => {
+                let mut exporter = opentelemetry_otlp::LogExporter::builder().with_http();
+                if let Some(protocol) = signal.protocol {
+                    exporter = exporter.with_protocol(protocol);
+                }
+                if let Some(endpoint) = endpoint {
+                    exporter = exporter.with_endpoint(format!("{endpoint}/v1/logs"));
+                }
+                let exporter = exporter.build().map_err(|e| e.to_string())?;
+                let mut batch = BatchConfigBuilder::default();
+                if let Some(interval) = config.logs_interval {
+                    batch = batch.with_scheduled_delay(interval);
+                }
+                let processor = BatchLogProcessor::builder(exporter).with_batch_config(batch.build()).build();
+                Some(SdkLoggerProvider::builder().with_resource(resource).with_log_processor(processor).build())
+            }
+        };
+        let meter = match &meters {
+            Some(provider) => provider.meter(SCOPE),
+            None => opentelemetry::global::meter_provider().meter(SCOPE),
+        };
+        Ok(Telemetry {
+            sessions: meter.u64_counter("docent.session.count").with_description("Sessions started").build(),
+            meters,
+            loggers,
+            session: Mutex::new(String::new()),
+        })
+    }
+
+    /// Attributes every signal carries, then `extra`.
+    fn attributes(&self, extra: impl IntoIterator<Item = KeyValue>) -> Vec<KeyValue> {
+        let mut attributes = vec![KeyValue::new("session.id", self.session.lock().map(|s| s.clone()).unwrap_or_default())];
+        attributes.extend(extra);
+        attributes
+    }
+
+    pub fn session_started(&self, id: &str) {
+        if let Ok(mut session) = self.session.lock() {
+            *session = id.to_string();
+        }
+        self.sessions.add(1, &self.attributes([]));
+    }
+
+    /// Export what's left and stop, on a thread of its own: the exporter's
+    /// HTTP client blocks, and the SDK's metric shutdown takes no deadline.
+    pub fn shutdown(&self, wait: Duration) {
+        let (meters, loggers) = (self.meters.clone(), self.loggers.clone());
+        let (done, finished) = mpsc::channel();
+        let spawned = std::thread::Builder::new().name("telemetry-shutdown".into()).spawn(move || {
+            if let Some(meters) = meters {
+                let _ = meters.shutdown();
+            }
+            if let Some(loggers) = loggers {
+                let _ = loggers.shutdown();
+            }
+            let _ = done.send(());
+        });
+        if spawned.is_ok() {
+            let _ = finished.recv_timeout(wait);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use serde_json::Value;
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        move |name| map.get(name).cloned()
+    }
+
+    #[test]
+    fn telemetry_is_off_unless_asked_for() {
+        assert_eq!(Config::from_env(env(&[])), (None, vec![]));
+        assert_eq!(Config::from_env(env(&[(ENABLE, "0"), ("OTEL_METRICS_EXPORTER", "otlp")])).0, None);
+    }
+
+    #[test]
+    fn both_signals_default_to_otlp_over_http_protobuf() {
+        let (config, notes) = Config::from_env(env(&[(ENABLE, "1")]));
+        let config = config.unwrap();
+        let protobuf = Some(Signal { protocol: Some(Protocol::HttpBinary) });
+        assert_eq!((config.metrics, config.logs), (protobuf.clone(), protobuf));
+        assert!(!config.log_prompts);
+        assert!(notes.is_empty());
+    }
+
+    #[test]
+    fn a_protocol_named_is_left_to_the_sdk() {
+        let (config, _) = Config::from_env(env(&[(ENABLE, "1"), ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")]));
+        assert_eq!(config.unwrap().metrics, Some(Signal::default()));
+    }
+
+    #[test]
+    fn a_signal_can_be_turned_off_or_given_an_unsupported_setting() {
+        let (config, notes) = Config::from_env(env(&[
+            (ENABLE, "1"),
+            ("OTEL_LOGS_EXPORTER", "none"),
+            ("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "grpc"),
+        ]));
+        let config = config.unwrap();
+        assert_eq!((config.metrics, config.logs), (None, None));
+        assert_eq!(notes, vec!["OTLP protocol grpc isn't supported; use http/protobuf or http/json".to_string()]);
+
+        let (_, notes) = Config::from_env(env(&[(ENABLE, "1"), ("OTEL_METRICS_EXPORTER", "console")]));
+        assert_eq!(notes, vec!["OTEL_METRICS_EXPORTER=console isn't supported; only otlp is".to_string()]);
+    }
+
+    #[test]
+    fn prompts_and_the_logs_interval_come_from_the_environment() {
+        let (config, _) =
+            Config::from_env(env(&[(ENABLE, "1"), ("OTEL_LOG_USER_PROMPTS", "1"), ("OTEL_LOGS_EXPORT_INTERVAL", "250")]));
+        let config = config.unwrap();
+        assert!(config.log_prompts);
+        assert_eq!(config.logs_interval, Some(Duration::from_millis(250)));
+    }
+
+    /// A collector on a loopback port: each POST's path and JSON body.
+    pub(crate) struct Collector {
+        pub endpoint: String,
+        pub received: Arc<Mutex<Vec<(String, Value)>>>,
+    }
+
+    impl Collector {
+        pub fn start() -> Collector {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let received: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+            let store = received.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let store = store.clone();
+                    std::thread::spawn(move || {
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut stream = stream;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let path = line.split_whitespace().nth(1).unwrap_or_default().to_string();
+                            let mut length = 0;
+                            loop {
+                                let mut header = String::new();
+                                reader.read_line(&mut header).unwrap();
+                                let header = header.trim();
+                                if header.is_empty() {
+                                    break;
+                                }
+                                if let Some((name, value)) = header.split_once(':')
+                                    && name.eq_ignore_ascii_case("content-length")
+                                {
+                                    length = value.trim().parse().unwrap();
+                                }
+                            }
+                            let mut body = vec![0; length];
+                            reader.read_exact(&mut body).unwrap();
+                            store.lock().unwrap().push((path, serde_json::from_slice(&body).unwrap_or(Value::Null)));
+                            let reply = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}";
+                            stream.write_all(reply.as_bytes()).unwrap();
+                        }
+                    });
+                }
+            });
+            Collector { endpoint, received }
+        }
+
+        /// Both signals over `http/json`, which these tests read.
+        pub fn config(&self) -> Config {
+            let signal = Some(Signal { protocol: Some(Protocol::HttpJson) });
+            Config { metrics: signal.clone(), logs: signal, ..Config::default() }
+        }
+
+        /// Telemetry as `config` says, sending here.
+        pub fn telemetry(&self, config: Config) -> Telemetry {
+            Telemetry::build(&config, Some(&self.endpoint)).unwrap()
+        }
+
+        /// Every metric data point received: name, value and attributes.
+        pub fn points(&self) -> Vec<(String, f64, HashMap<String, Value>)> {
+            let mut points = Vec::new();
+            for (path, body) in self.received.lock().unwrap().iter() {
+                if path != "/v1/metrics" {
+                    continue;
+                }
+                for metric in pointers(body, "/resourceMetrics", "/scopeMetrics", "/metrics") {
+                    let name = metric["name"].as_str().unwrap_or_default().to_string();
+                    for point in metric.pointer("/sum/dataPoints").and_then(Value::as_array).into_iter().flatten() {
+                        let value = point["asDouble"]
+                            .as_f64()
+                            .or_else(|| point["asInt"].as_str().and_then(|v| v.parse().ok()))
+                            .or_else(|| point["asInt"].as_f64())
+                            .unwrap_or_default();
+                        points.push((name.clone(), value, attributes(&point["attributes"])));
+                    }
+                }
+            }
+            points
+        }
+
+        /// The resource attributes of the first export.
+        pub fn resource(&self) -> HashMap<String, Value> {
+            let received = self.received.lock().unwrap();
+            let (_, body) = received.first().expect("an export");
+            let resource = body.pointer("/resourceMetrics/0/resource").or_else(|| body.pointer("/resourceLogs/0/resource"));
+            attributes(&resource.unwrap()["attributes"])
+        }
+    }
+
+    /// The objects under each `paths` array in turn, flattened.
+    pub(crate) fn pointers<'a>(body: &'a Value, outer: &str, middle: &str, inner: &str) -> Vec<&'a Value> {
+        let list = |v: &'a Value, p: &str| v.pointer(p).and_then(Value::as_array).map(|a| a.iter().collect::<Vec<_>>()).unwrap_or_default();
+        list(body, outer).into_iter().flat_map(|o| list(o, middle)).flat_map(|m| list(m, inner)).collect()
+    }
+
+    /// OTLP JSON attributes as a map of plain values.
+    pub(crate) fn attributes(list: &Value) -> HashMap<String, Value> {
+        list.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|kv| {
+                let value = kv["value"].as_object()?.values().next()?.clone();
+                Some((kv["key"].as_str()?.to_string(), value))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_session_is_counted_with_its_id_and_the_service() {
+        let collector = Collector::start();
+        let telemetry = collector.telemetry(collector.config());
+
+        telemetry.session_started("cli-1");
+        telemetry.shutdown(Duration::from_secs(5));
+
+        let points = collector.points();
+        assert_eq!(points.len(), 1, "{points:?}");
+        let (name, value, attributes) = &points[0];
+        assert_eq!((name.as_str(), *value), ("docent.session.count", 1.0));
+        assert_eq!(attributes["session.id"], "cli-1");
+        let resource = collector.resource();
+        assert_eq!(resource["service.name"], "docent");
+        assert_eq!(resource["service.version"], env!("CARGO_PKG_VERSION"));
+        assert!(resource.contains_key("process.pid"));
+    }
+
+    #[test]
+    fn an_unreachable_collector_never_holds_up_shutdown() {
+        // A port nothing listens on.
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let signal = Some(Signal { protocol: Some(Protocol::HttpJson) });
+        let config = Config { metrics: signal.clone(), logs: signal, ..Config::default() };
+        let telemetry = Telemetry::build(&config, Some(&format!("http://127.0.0.1:{port}"))).unwrap();
+        telemetry.session_started("cli-2");
+
+        let started = std::time::Instant::now();
+        telemetry.shutdown(Duration::from_millis(500));
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+}

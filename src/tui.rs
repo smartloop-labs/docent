@@ -98,6 +98,7 @@ pub fn run(client: &Client, prompt: Option<String>, project: Option<String>, ses
         if enhanced {
             let _ = crossterm::execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
         }
+        crate::telemetry::shutdown();
         hook(info);
     }));
     let mut app = App::new(client.clone(), prompt, project, session);
@@ -118,6 +119,7 @@ pub fn run(client: &Client, prompt: Option<String>, project: Option<String>, ses
     ratatui::restore();
     // A chat turn may still be streaming; don't wait for it.
     runtime.shutdown_background();
+    crate::telemetry::shutdown();
     // An agent this session started goes with it, unless another session
     // still uses it.
     if crate::is_local() && framework::stop_launched() {
@@ -3520,12 +3522,19 @@ impl App {
         self.open_project(chosen);
     }
 
+    /// `self.session` is under way in the current project. A session counts
+    /// only once it has one, as setup may still replace the startup id.
+    fn session_began(&self) {
+        crate::telemetry::session_started(&self.session);
+    }
+
     /// Chat in `chosen`, the project found for the folder the chat opened
     /// in.
     fn open_project(&mut self, chosen: Option<(String, String)>) {
         match chosen {
             Some(project) => {
                 self.project = Some(project);
+                self.session_began();
                 // Its folder's skills go to it, wherever the folder is.
                 self.follow_project();
                 // Read now, so a project with no model enabled says so at once.
@@ -3708,6 +3717,7 @@ impl App {
         self.entries.push(Entry::Notice(format!("Switched to project {}", project.1)));
         let id = project.0.clone();
         self.project = Some(project);
+        self.session_began();
         self.follow_project();
         self.load_models();
         self.load_skills();
@@ -4713,6 +4723,7 @@ impl App {
                 self.ask = None;
                 self.tooling = None;
                 self.session = chat::new_session_id();
+                self.session_began();
                 self.scroll_back = 0;
             }
             // `!command` runs in the working directory, its output kept for

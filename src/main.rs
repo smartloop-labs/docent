@@ -23,6 +23,7 @@ mod progress;
 mod sessions;
 mod skills;
 mod summary;
+mod telemetry;
 mod tui;
 mod update;
 mod usage;
@@ -1162,6 +1163,11 @@ fn main() {
         Commands::Run(RunArgs { prompt, project, session }) => {
             if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
                 fail("docent needs a terminal: run it in one, not with its input or output piped".to_string());
+            }
+            // Before the app's threads start: the exporters' HTTP client
+            // can't be built inside its async runtime.
+            for note in telemetry::init() {
+                eprintln!("Telemetry: {note}");
             }
             // The app shows setup itself, so the agent may still be down.
             tui::run(&Client::new(), prompt, project, session);

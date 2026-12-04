@@ -45,6 +45,12 @@ pulldown-cmark = { version = "0.13", default-features = false }
 unicode-width = "0.2"
 # Line diffs of files a reply changes.
 similar = "3.2.1"
+# OpenTelemetry metrics and events, opted into with DOCENT_ENABLE_TELEMETRY
+# and configured by the standard OTEL_* variables. No internal-logs: the SDK
+# must never write into the terminal UI.
+opentelemetry = { version = "0.33", default-features = false, features = ["metrics", "logs"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["metrics", "logs"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["metrics", "logs", "http-proto", "http-json", "reqwest-blocking-client"] }
 
 # To end a shell command's whole process group on /stop, and on quitting.
 [target.'cfg(unix)'.dependencies]
