@@ -309,7 +309,10 @@ export OTEL_LOGS_EXPORT_INTERVAL=1000               # ms; how soon events go out
 Every metric and event carries `session.id`. The resource has
 `service.name=docent`, `service.version` and `process.pid`, so a monitor can
 match a session to its process. Metrics are delta counters unless
-`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` says otherwise.
+`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` says otherwise; with
+cumulative metrics in a backend such as Prometheus, where each session would
+be a series of its own, `OTEL_METRICS_INCLUDE_SESSION_ID=false` leaves it off
+the metrics (events keep it).
 
 | Metric | Attributes |
 | --- | --- |

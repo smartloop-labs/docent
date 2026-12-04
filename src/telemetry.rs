@@ -33,7 +33,7 @@ const SCOPE: &str = "docent";
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
 /// What the environment asks for.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub metrics: Option<Signal>,
     pub logs: Option<Signal>,
@@ -41,6 +41,16 @@ pub struct Config {
     pub log_prompts: bool,
     /// `OTEL_LOGS_EXPORT_INTERVAL`, in place of the SDK's batch delay.
     pub logs_interval: Option<Duration>,
+    /// Metrics carry `session.id` unless `OTEL_METRICS_INCLUDE_SESSION_ID`
+    /// is false: each session is then a series of its own, which a
+    /// cumulative backend keeps. Events always carry it.
+    pub metrics_session_id: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { metrics: None, logs: None, log_prompts: false, logs_interval: None, metrics_session_id: true }
+    }
 }
 
 /// One signal's exporter settings beyond what the SDK reads itself.
@@ -83,7 +93,14 @@ impl Config {
         let logs = signal("OTEL_LOGS_EXPORTER", "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL");
         let logs_interval =
             var("OTEL_LOGS_EXPORT_INTERVAL").and_then(|ms| ms.trim().parse().ok()).map(Duration::from_millis);
-        let config = Config { metrics, logs, log_prompts: on("OTEL_LOG_USER_PROMPTS"), logs_interval };
+        let off = |name: &str| var(name).is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false"));
+        let config = Config {
+            metrics,
+            logs,
+            log_prompts: on("OTEL_LOG_USER_PROMPTS"),
+            logs_interval,
+            metrics_session_id: !off("OTEL_METRICS_INCLUDE_SESSION_ID"),
+        };
         (Some(config), notes)
     }
 }
@@ -94,6 +111,7 @@ pub struct Telemetry {
     loggers: Option<SdkLoggerProvider>,
     logger: Option<SdkLogger>,
     log_prompts: bool,
+    metrics_session_id: bool,
     session: Mutex<String>,
     /// Orders events, which can share a timestamp.
     sequence: AtomicU64,
@@ -278,14 +296,19 @@ impl Telemetry {
             loggers,
             logger,
             log_prompts: config.log_prompts,
+            metrics_session_id: config.metrics_session_id,
             session: Mutex::new(String::new()),
             sequence: AtomicU64::new(0),
         })
     }
 
-    /// Attributes every signal carries, then `extra`.
+    /// A metric point's attributes: `session.id` unless turned off, then
+    /// `extra`.
     fn attributes(&self, extra: impl IntoIterator<Item = KeyValue>) -> Vec<KeyValue> {
-        let mut attributes = vec![KeyValue::new("session.id", self.session.lock().map(|s| s.clone()).unwrap_or_default())];
+        let mut attributes = Vec::new();
+        if self.metrics_session_id {
+            attributes.push(KeyValue::new("session.id", self.session.lock().map(|s| s.clone()).unwrap_or_default()));
+        }
         attributes.extend(extra);
         attributes
     }
@@ -447,6 +470,7 @@ pub(crate) mod tests {
         let protobuf = Some(Signal { protocol: Some(Protocol::HttpBinary) });
         assert_eq!((config.metrics, config.logs), (protobuf.clone(), protobuf));
         assert!(!config.log_prompts);
+        assert!(config.metrics_session_id);
         assert!(notes.is_empty());
     }
 
@@ -729,6 +753,23 @@ pub(crate) mod tests {
         let active = point("docent.active_time.total");
         assert_eq!((active.1, &active.2["type"]), (2.5, &Value::from("cli")));
         assert!(points.iter().all(|(_, _, a)| a["session.id"] == "cli-4"));
+    }
+
+    #[test]
+    fn metrics_can_leave_the_session_out_while_events_keep_it() {
+        let (config, _) = Config::from_env(env(&[(ENABLE, "1"), ("OTEL_METRICS_INCLUDE_SESSION_ID", "false")]));
+        assert!(!config.unwrap().metrics_session_id);
+
+        let collector = Collector::start();
+        let telemetry = collector.telemetry(Config { metrics_session_id: false, ..collector.config() });
+        telemetry.session_started("cli-5");
+        telemetry.user_prompt("hi");
+        telemetry.shutdown(Duration::from_secs(5));
+
+        let points = collector.points();
+        assert!(!points.is_empty());
+        assert!(points.iter().all(|(_, _, a)| !a.contains_key("session.id")), "{points:?}");
+        assert_eq!(collector.events()[0].1["session.id"], "cli-5");
     }
 
     #[test]
