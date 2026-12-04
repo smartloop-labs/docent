@@ -119,6 +119,8 @@ pub fn run(client: &Client, prompt: Option<String>, project: Option<String>, ses
     ratatui::restore();
     // A chat turn may still be streaming; don't wait for it.
     runtime.shutdown_background();
+    // Herdr first: telemetry may wait on a slow collector.
+    crate::herdr::release();
     crate::telemetry::shutdown();
     // An agent this session started goes with it, unless another session
     // still uses it.
@@ -1944,6 +1946,7 @@ impl App {
         while !self.quit {
             self.settle();
             self.send_queued();
+            crate::herdr::state(self.herdr_state());
             terminal
                 .draw(|frame| self.draw(frame))
                 .map_err(|e| format!("Failed to draw: {}", e))?;
@@ -1979,6 +1982,18 @@ impl App {
         self.stop_jobs(|_| true);
         let prompts = self.entries.iter().filter(|e| matches!(e, Entry::User(_))).count();
         Ok(Exit { session: self.session, project: self.project, prompts, resumed: false, remembered: false })
+    }
+
+    /// What Herdr shows for this pane: waiting on the user for a command's
+    /// approval or a password, answering or running a command, or idle.
+    fn herdr_state(&self) -> crate::herdr::State {
+        if self.ask.is_some() || !self.passwords.is_empty() {
+            crate::herdr::State::Blocked
+        } else if self.turn.is_some() || self.jobs.iter().any(|j| self.shell_of(j.id).is_none_or(|s| !s.background)) {
+            crate::herdr::State::Working
+        } else {
+            crate::herdr::State::Idle
+        }
     }
 
     // ----- background work -------------------------------------------------
@@ -3554,6 +3569,7 @@ impl App {
     /// only once it has one, as setup may still replace the startup id.
     fn session_began(&self) {
         crate::telemetry::session_started(&self.session);
+        crate::herdr::session(&self.session);
     }
 
     /// Chat in `chosen`, the project found for the folder the chat opened
@@ -7946,6 +7962,29 @@ mod tests {
         // A fixed id for the tests, not a session asked back.
         app.resuming = false;
         app
+    }
+
+    #[test]
+    fn herdr_sees_a_question_as_blocked_and_a_command_as_working() {
+        use crate::herdr::State;
+        let mut app = app();
+        assert_eq!(app.herdr_state(), State::Idle);
+
+        app.ask = Some((std::path::PathBuf::from("."), vec!["ls".into()]));
+        assert_eq!(app.herdr_state(), State::Blocked);
+        app.ask = None;
+
+        let (reply, _answer) = std::sync::mpsc::channel();
+        app.apply(AppEvent::Password(crate::askpass::Ask { prompt: "Password:".into(), reply }));
+        assert_eq!(app.herdr_state(), State::Blocked);
+        app.passwords.clear();
+
+        let (_, _report) = app.shell_entry("cargo test".into(), false);
+        assert_eq!(app.herdr_state(), State::Working);
+        app.jobs.clear();
+        // A dev server left running in the background isn't work to wait on.
+        let _ = app.shell_entry("npm run dev".into(), true);
+        assert_eq!(app.herdr_state(), State::Idle);
     }
 
     /// A run's report with nobody listening.

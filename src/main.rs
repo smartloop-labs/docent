@@ -14,6 +14,7 @@ mod chat;
 mod docent;
 mod files;
 mod framework;
+mod herdr;
 mod links;
 mod lookup;
 mod lsp;
@@ -1169,6 +1170,7 @@ fn main() {
             for note in telemetry::init() {
                 eprintln!("Telemetry: {note}");
             }
+            herdr::init();
             // The app shows setup itself, so the agent may still be down.
             tui::run(&Client::new(), prompt, project, session);
         }

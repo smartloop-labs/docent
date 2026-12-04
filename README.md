@@ -330,6 +330,10 @@ body:
 | `tool_decision` | `tool_name`, `decision` (`accept`, `reject`), `source` (`config`, `user_temporary`, `user_permanent`, `user_reject`) |
 | `tool_result` | `tool_name`, `success`, `duration_ms`, `error` |
 
+In a [Herdr](https://herdr.dev) pane, docent also tells Herdr what it's doing
+(working, waiting on your OK or a password, or idle) and which session to
+resume after a restart. Nothing to set up, and it doesn't need telemetry on.
+
 ## License
 
 Docent is source-available under the [Business Source License 1.1](LICENSE) (`BUSL-1.1`).
