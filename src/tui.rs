@@ -258,9 +258,6 @@ enum AppEvent {
     Diagnostics(usize, Vec<&'static str>, Vec<lsp::Problem>),
     /// The pre-run skill's lookup is done: the turn it held goes now.
     PreRun(Box<PreRun>),
-    /// The agent's summary of a settled task, by the ask's id: `None` when
-    /// it had none to give, an error when it couldn't be asked.
-    Summary(usize, Result<Option<String>, String>),
 }
 
 /// One `Steps` call, carried from a worker thread to the app.
@@ -1791,18 +1788,9 @@ struct App {
     /// fix rounds, summarized once it settles.
     task: Option<summary::TaskRecord>,
     /// When the user's last prompt was sent, and the tokens its replies
-    /// have streamed since, for the line that ends it: timed to that line,
-    /// so a summary's wait counts, as the next prompt waits on it too.
+    /// have streamed since, for the line that ends it.
     task_started: Instant,
     task_tokens: u64,
-    /// The summary asked for, by id, with the plain one that stands in
-    /// should it not come; the task's `Entry::Finished` goes under it. The
-    /// next prompt waits for it.
-    summarizing: Option<(usize, String)>,
-    /// Summaries asked for, for their ids.
-    summaries: usize,
-    /// A summary couldn't be asked for this session, and why was said.
-    summary_failed: bool,
     /// Rounds of fixing a reply's failed command since the user's last
     /// prompt, so a command that keeps failing doesn't go on forever.
     command_round: u32,
@@ -1918,9 +1906,6 @@ impl App {
             task: None,
             task_started: Instant::now(),
             task_tokens: 0,
-            summarizing: None,
-            summaries: 0,
-            summary_failed: false,
             command_round: 0,
             look_up: false,
             pre_run: None,
@@ -2349,6 +2334,8 @@ impl App {
         }
         let (tx, session, client) = (self.tx.clone(), self.session.clone(), self.client.clone());
         let (files_dir, whole) = (sent.files_dir.clone(), sent.whole.clone());
+        // The task as recorded so far, for the framework's `summarize` tool.
+        let record = self.task.as_ref().map(|t| t.body(&project));
         let task = tokio::spawn(async move {
             let events = tx.clone();
             let mut on = move |event| {
@@ -2378,6 +2365,7 @@ impl App {
                 session_id: &session,
                 tools: sent.cwd.is_some(),
                 rounds: &rounds,
+                task: record.as_ref(),
             };
             let result = chat::stream_turn(&chat, &request, &mut on).await;
             let _ = tx.send(AppEvent::TurnDone(result));
@@ -3185,7 +3173,6 @@ impl App {
         self.commands = None;
         self.tooling = None;
         self.task = None;
-        self.summarizing = None;
         if self.pre_run.take().is_some() {
             self.entries.push(Entry::Notice("Stopped reading the API; the prompt wasn't sent".to_string()));
         }
@@ -3277,7 +3264,6 @@ impl App {
                 }
             }
             AppEvent::Chat(event) => self.chat_event(event),
-            AppEvent::Summary(id, text) => self.summarized(id, text),
             AppEvent::TurnDone(result) => {
                 let Some(turn) = self.turn.take() else { return };
                     // A turn can add a skill ("save this as a skill"); read the
@@ -3743,6 +3729,13 @@ impl App {
     }
 
     fn chat_event(&mut self, event: ChatEvent) {
+        // The model's summary of the task, kept for when it settles.
+        if let ChatEvent::Summary(summary) = &event {
+            if let Some(task) = self.task.as_mut() {
+                task.summarized(summary);
+            }
+            return;
+        }
         let Some(turn) = self.turn.as_mut() else { return };
         let Some(Entry::Reply(reply)) = self.entries.get_mut(turn.entry) else { return };
         match event {
@@ -3804,6 +3797,7 @@ impl App {
             }
             ChatEvent::Retrying(e) => reply.warnings.push(format!("Connection dropped, retrying: {}", e)),
             ChatEvent::ToolCalls(calls) => turn.calls = calls,
+            ChatEvent::Summary(_) => {}
         }
     }
 
@@ -4399,8 +4393,6 @@ impl App {
             }
             // Esc interrupts the reply: the next queued prompt goes at once.
             KeyCode::Esc if self.turn.is_some() || self.pre_run.is_some() => self.stop_turn(),
-            // Esc doesn't wait for the agent's summary: the plain one goes.
-            KeyCode::Esc if let Some((id, _)) = self.summarizing => self.summarized(id, Ok(None)),
             // Up on an empty prompt takes back the last queued one, to edit.
             KeyCode::Up if self.input.is_empty() && !self.queued.is_empty() => {
                 let last = self.queued.pop().expect("queued is not empty");
@@ -4801,54 +4793,23 @@ impl App {
             && self.ask.is_none()
             && self.commands.is_none()
             && self.check.is_none()
-            && self.summarizing.is_none()
             && !self.entries.iter().any(|e| matches!(e, Entry::Shell(s) if !s.background && s.ended.is_none()))
     }
 
     /// The user's task, once nothing more of it is coming, ends on a line
-    /// saying how long it took. One that changed or checked files is
-    /// summarized above that line: by the agent, or plainly from the
-    /// record should it not answer.
+    /// saying how long it took. One that changed or checked files, or that
+    /// the model summed up, is summarized above that line: in the model's
+    /// words, from its `summarize` call during the task, or plainly from the
+    /// record. Nothing is asked for here, so the next prompt goes at once.
     fn settle(&mut self) {
         let calling = self.tooling.as_ref().is_some_and(|t| t.calls.iter().any(|c| c.result.is_none()));
         if self.task.is_none() || calling || !self.idle() {
             return;
         }
         let Some(task) = self.task.take() else { return };
-        let project = self.project.clone().map(|(project, _)| project);
-        let Some(project) = project.filter(|_| task.worth_summarizing()) else {
-            self.entries.push(self.finished());
-            self.scroll_back = 0;
-            return;
-        };
-        self.summaries += 1;
-        let id = self.summaries;
-        self.summarizing = Some((id, task.plain()));
-        if cfg!(test) {
-            return;
+        if self.project.is_some() && task.worth_summarizing() {
+            self.entries.push(Entry::Summary(task.outcome()));
         }
-        let body = task.body(&project);
-        self.spawn(move |client, tx| {
-            let _ = tx.send(AppEvent::Summary(id, summary::summarize(&client, &crate::api_url(), &body)));
-        });
-    }
-
-    /// Summary `id` is in: the agent's, or the plain one when it had none
-    /// or couldn't be asked. Why it couldn't is said once a session, so a
-    /// summary that never comes, as from an agent without the call, shows
-    /// why rather than passing for the agent's.
-    fn summarized(&mut self, id: usize, text: Result<Option<String>, String>) {
-        let Some((_, plain)) = self.summarizing.take_if(|(asked, _)| *asked == id) else { return };
-        let text = match text {
-            Ok(text) => text,
-            Err(why) => {
-                if !std::mem::replace(&mut self.summary_failed, true) {
-                    self.entries.push(Entry::Warning(format!("{why}; showing docent's own summary")));
-                }
-                None
-            }
-        };
-        self.entries.push(Entry::Summary(text.unwrap_or(plain)));
         self.entries.push(self.finished());
         self.scroll_back = 0;
     }
@@ -5178,7 +5139,6 @@ impl App {
                 }
                 lines.push(working(what, detail));
             }
-            (_, None) if self.summarizing.is_some() => lines.push(working("Summarizing".to_string(), "esc skips".to_string())),
             _ => {}
         }
         lines
@@ -8689,28 +8649,35 @@ mod tests {
         app.task = Some(summary::TaskRecord::new("what is this?"));
         turn(&mut app, "A Rust project.");
         app.settle();
-        assert!(app.task.is_none() && app.summarizing.is_none());
+        assert!(app.task.is_none() && summaries(&app) == 0);
         assert!(matches!(app.entries.last(), Some(Entry::Finished(_, 1))));
         assert!(screen(&app, 80, 30).contains("■ Finished in 0s · 1 token"));
         app.task_tokens = 0;
         // A task that writes a file isn't summarized while it's checked.
         app.task = Some(summary::TaskRecord::new("add main"));
         turn(&mut app, "Done.\n\n`src/main.rs`\n```rust\nfn main() {}\n```\n");
+        // The model summed it up with `summarize` while it ran.
+        app.turn = Some(Turn {
+            started: Instant::now(),
+            task: runtime.spawn(async {}),
+            entry: app.entries.len() - 1,
+            tokens: 0,
+            activity: None,
+            files_dir: Some(dir.path().to_path_buf()),
+            whole: Vec::new(),
+            calls: Vec::new(),
+        });
+        app.apply(AppEvent::Chat(ChatEvent::Summary("Added src/main.rs; it builds and its tests pass.".into())));
+        app.turn = None;
         app.settle();
-        assert!(app.summarizing.is_none(), "the check is still running");
+        assert_eq!(summaries(&app), 0, "the check is still running");
         let id = app.check.as_ref().expect("a check runs").id;
         app.apply(AppEvent::Check(id, String::new(), Ended::Exited(0)));
         let id = app.check.as_ref().expect("the tests run").id;
         app.apply(AppEvent::Check(id, String::new(), Ended::Exited(0)));
         app.settle();
-        let (asked, plain) = app.summarizing.clone().expect("a summary is asked for once it settles");
-        assert_eq!(plain, "Created src/main.rs (+1 −0). `cargo check --quiet` passed. `cargo test --quiet` passed.");
-        assert!(!app.idle(), "the next prompt waits for it");
-        assert!(screen(&app, 80, 30).contains("Summarizing… (esc skips)"));
-        app.settle();
-        assert_eq!(app.summaries, 1, "asked once");
-        // The agent's summary goes under the task, over its finished line.
-        app.apply(AppEvent::Summary(asked, Ok(Some("Added src/main.rs; it builds and its tests pass.".into()))));
+        // Settled, it's shown at once: nothing asked for, nothing waited on.
+        assert!(app.idle(), "the next prompt goes at once");
         let at = app.entries.len() - 2;
         assert!(matches!(&app.entries[at], Entry::Summary(s) if s == "Added src/main.rs; it builds and its tests pass."));
         assert!(matches!(app.entries.last(), Some(Entry::Finished(_, 1))));
@@ -8718,8 +8685,8 @@ mod tests {
         let text = screen(&app, 80, 30);
         assert!(text.contains("■ Summary") && text.contains("  Added src/main.rs; it builds"), "{}", text);
         assert!(text.find("■ Summary") < text.rfind("■ Finished in"), "{}", text);
-        // Asked again, it's not said twice.
-        app.apply(AppEvent::Summary(asked, Ok(Some("again".into()))));
+        // Settled, it's not said twice.
+        app.settle();
         assert_eq!(summaries(&app), 1);
     }
 
@@ -8753,7 +8720,7 @@ mod tests {
         turn(&mut app, 4);
         app.settle();
         // With no project, nothing's summarized, but it still ends.
-        assert!(app.summarizing.is_none());
+        assert!(!app.entries.iter().any(|e| matches!(e, Entry::Summary(_))));
         assert!(matches!(app.entries.last(), Some(Entry::Finished(_, 7))));
         assert!(screen(&app, 80, 30).contains("■ Finished in 0s · 7 tokens"));
         // Settled, it isn't said again.
@@ -8787,7 +8754,7 @@ mod tests {
         app.settle();
         assert!(matches!(app.entries.last(), Some(Entry::Reply(r)) if r.ended.as_deref() == Some(error)));
         // Not finished, nor summarized, though it changed a file.
-        assert!(app.task.is_none() && app.summarizing.is_none());
+        assert!(app.task.is_none() && !app.entries.iter().any(|e| matches!(e, Entry::Summary(_))));
         assert!(!app.entries.iter().any(|e| matches!(e, Entry::Finished(..))));
         assert!(app.idle());
     }
@@ -8803,7 +8770,6 @@ mod tests {
         task.reply("Which prefix format do you use?");
         app.task = Some(task);
         app.settle();
-        assert!(app.summarizing.is_none());
         assert!(matches!(app.entries.last(), Some(Entry::Finished(..))));
         assert!(!app.entries.iter().any(|e| matches!(e, Entry::Summary(_))));
         // Stopped partway, it didn't finish: no line.
@@ -8822,39 +8788,7 @@ mod tests {
     }
 
     #[test]
-    fn a_summary_that_cant_be_asked_for_says_why_once() {
-        let mut app = app();
-        app.phase = Phase::Ready;
-        app.project = Some(("p1".into(), "app".into()));
-        let warnings = |app: &App| app.entries.iter().filter(|e| matches!(e, Entry::Warning(_))).count();
-        for _ in 0..2 {
-            let mut task = summary::TaskRecord::new("bump the version");
-            task.file("Cargo.toml", false, 1, 1);
-            app.task = Some(task);
-            app.settle();
-            let (asked, _) = app.summarizing.clone().expect("asked");
-            app.apply(AppEvent::Summary(asked, Err("Failed to summarize: 404 Not Found".into())));
-            let at = app.entries.len() - 2;
-            assert!(matches!(&app.entries[at], Entry::Summary(s) if s == "Updated Cargo.toml (+1 −1)."));
-            assert!(matches!(app.entries.last(), Some(Entry::Finished(..))));
-        }
-        assert_eq!(warnings(&app), 1, "said once a session");
-        let text = screen(&app, 100, 30);
-        assert!(text.contains("Failed to summarize: 404 Not Found; showing docent's own summary"), "{}", text);
-        // None to give isn't a failure: nothing's said.
-        let mut app = self::app();
-        app.project = Some(("p1".into(), "app".into()));
-        let mut task = summary::TaskRecord::new("bump the version");
-        task.file("Cargo.toml", false, 1, 1);
-        app.task = Some(task);
-        app.settle();
-        let (asked, _) = app.summarizing.clone().expect("asked");
-        app.apply(AppEvent::Summary(asked, Ok(None)));
-        assert_eq!(warnings(&app), 0);
-    }
-
-    #[test]
-    fn esc_skips_the_agents_summary_for_the_plain_one() {
+    fn a_task_the_model_didnt_sum_up_gets_the_plain_summary_at_once() {
         let mut app = app();
         app.phase = Phase::Ready;
         app.project = Some(("p1".into(), "app".into()));
@@ -8862,15 +8796,13 @@ mod tests {
         task.file("Cargo.toml", false, 1, 1);
         app.task = Some(task);
         app.settle();
-        let (asked, _) = app.summarizing.clone().expect("asked");
-        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        let plain = "Updated Cargo.toml (+1 −1).";
-        let summary = |app: &App| matches!(&app.entries[app.entries.len() - 2], Entry::Summary(s) if s == plain);
-        assert!(summary(&app) && matches!(app.entries.last(), Some(Entry::Finished(..))));
-        assert!(app.summarizing.is_none() && app.idle());
-        // The agent's, coming late, goes nowhere.
-        app.apply(AppEvent::Summary(asked, Ok(Some("late".into()))));
-        assert!(summary(&app) && matches!(app.entries.last(), Some(Entry::Finished(..))));
+        let at = app.entries.len() - 2;
+        assert!(matches!(&app.entries[at], Entry::Summary(s) if s == "Updated Cargo.toml (+1 −1)."));
+        assert!(matches!(app.entries.last(), Some(Entry::Finished(..))));
+        assert!(app.idle());
+        // A summary with no task to keep it goes nowhere.
+        app.chat_event(ChatEvent::Summary("late".into()));
+        assert!(!app.entries.iter().any(|e| matches!(e, Entry::Summary(s) if s == "late")));
     }
 
     #[test]
@@ -11827,18 +11759,16 @@ mod tests {
         assert!(line < at(&app, &user("second")));
         assert_eq!(app.task_tokens, 0, "the next prompt counts from nothing");
 
-        // One that changed files waits on its summary; the next prompt
-        // waits too, then goes under the summary and its line.
+        // One that changed files ends on the summary the model gave as it
+        // ran; the next prompt doesn't wait for one, and goes under it.
         app.task.as_mut().unwrap().file("notes.md", false, 1, 0);
+        app.chat_event(ChatEvent::Summary("Updated notes.md.".into()));
         app.input = "third".into();
         app.submit();
         done(&mut app, 4);
         round(&mut app);
-        let (asked, _) = app.summarizing.clone().expect("a summary is asked for");
-        assert!(app.queued.len() == 1 && app.turn.is_none(), "the next prompt waits for the summary");
-        app.apply(AppEvent::Summary(asked, Ok(Some("Updated notes.md.".into()))));
-        round(&mut app);
-        assert!(app.queued.is_empty() && app.turn.is_some());
+        assert!(app.queued.is_empty() && app.turn.is_some(), "the next prompt went at once");
+        assert!(app.entries.iter().any(|e| matches!(e, Entry::Summary(s) if s == "Updated notes.md.")));
         let summary = at(&app, &|e| matches!(e, Entry::Summary(_)));
         let line = at(&app, &|e| matches!(e, Entry::Finished(_, 4)));
         assert!(summary < line && line < at(&app, &user("third")), "summary, line, then the next prompt");

@@ -78,6 +78,9 @@ pub enum ChatEvent {
     /// The tool calls the reply ended with, once each is whole: the turn
     /// goes on once they've run and their results are sent back.
     ToolCalls(Vec<ToolCall>),
+    /// The model's summary of the task, from the framework's `summarize`
+    /// tool over the `task` the turn sent: shown once the task settles.
+    Summary(String),
 }
 
 /// A finished turn's size and time.
@@ -142,6 +145,10 @@ pub struct Request<'a> {
     /// assistant message with its `tool_calls`, then a `tool` message with
     /// each call's result.
     pub rounds: &'a [serde_json::Value],
+    /// The task this turn belongs to, as recorded so far: the framework's
+    /// `summarize` tool sums it up, and the summary comes back as
+    /// [`ChatEvent::Summary`].
+    pub task: Option<&'a serde_json::Value>,
 }
 
 /// A tool call the reply asked for: the call's id, which its result goes
@@ -315,6 +322,9 @@ pub fn request_body(request: &Request) -> serde_json::Value {
         "project_id": request.project_id,
         "stream": true,
     });
+    if let Some(task) = request.task {
+        body["task"] = task.clone();
+    }
     // Docent's own tools, which it runs: they need a folder. The framework
     // adds `web_search` and `web_fetch` to whatever is sent here, on every
     // turn, and runs those itself.
@@ -391,6 +401,11 @@ async fn stream_turn_once(
                 if let Some(list) = event["citations"].as_array() {
                     let citations = list.iter().filter_map(|c| serde_json::from_value(c.clone()).ok()).collect();
                     on(ChatEvent::Citations(citations));
+                }
+            }
+            Some("chat.summary") => {
+                if let Some(summary) = event["summary"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    on(ChatEvent::Summary(summary.to_string()));
                 }
             }
             Some("chat.status") => match event["message"].as_str() {
@@ -691,8 +706,10 @@ mod tests {
             session_id: "s1",
             tools: true,
             rounds: &rounds,
+            task: None,
         };
         let body = request_body(&request);
+        assert!(body.get("task").is_none(), "no task, none sent");
         assert_eq!(body["tool_choice"], "auto");
         assert_eq!(body["tools"][0]["type"], "function");
         assert_eq!(body["tools"][0]["function"]["name"], TOOL_NAME);
@@ -713,6 +730,22 @@ mod tests {
         let plain = request_body(&Request { system: None, tools: false, rounds: &[], attachments: &["a1".into()], ..request });
         assert!(plain.get("tools").is_none() && plain.get("tool_choice").is_none());
         assert_eq!(plain["messages"], serde_json::json!([{"role": "user", "content": "list it", "attachments": ["a1"]}]));
+    }
+
+    #[test]
+    fn a_turn_carries_its_task_for_the_summarize_tool() {
+        let task = serde_json::json!({"project_id": "p1", "request": "add a flag", "files": []});
+        let request = Request {
+            system: None,
+            message: "add a flag",
+            attachments: &[],
+            project_id: "p1",
+            session_id: "s1",
+            tools: true,
+            rounds: &[],
+            task: Some(&task),
+        };
+        assert_eq!(request_body(&request)["task"], task);
     }
 
     #[test]
