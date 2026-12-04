@@ -1447,7 +1447,10 @@ impl Tooling {
                 // Reading the project only reads: it's done at once, with
                 // no question, and what was read whole may be given back so.
                 if call.name == files::EXPLORE_TOOL {
+                    let started = Instant::now();
                     let (result, note) = self.explore(&call.arguments);
+                    let error = result.strip_prefix("Error: ").map(|e| e.lines().next().unwrap_or_default());
+                    crate::telemetry::tool_result(files::EXPLORE_TOOL, error, started.elapsed());
                     shown.push_str(&format!("\n\n{}\n", note));
                     c.result = Some(result);
                     return c;
@@ -2934,6 +2937,9 @@ impl App {
         // None waiting, the reply's tool calls that needed none may go on.
         let Some((root, commands)) = self.commands.take() else { return self.tool_round_done() };
         if self.always_run {
+            for _ in &commands {
+                crate::telemetry::tool_decision(chat::TOOL_NAME, true, "config");
+            }
             return self.run_allowed(root, commands);
         }
         // An earlier question still open is answered by this one.
@@ -2948,6 +2954,14 @@ impl App {
     fn answer_ask(&mut self, run: bool, always: bool) {
         let Some((root, commands)) = self.ask.take() else { return };
         self.entries.retain(|e| !matches!(e, Entry::Ask(..)));
+        let source = match (run, always) {
+            (false, _) => "user_reject",
+            (true, true) => "user_permanent",
+            (true, false) => "user_temporary",
+        };
+        for _ in &commands {
+            crate::telemetry::tool_decision(chat::TOOL_NAME, run, source);
+        }
         if !run {
             self.entries.push(Entry::Notice(format!("Skipped: {}", one_line(&commands))));
             self.scroll_back = 0;
@@ -3062,6 +3076,12 @@ impl App {
     /// with other commands or with files, for a few rounds only. Done, it
     /// isn't asked anything: what was printed rides with the next prompt.
     fn ran(&mut self, id: usize, project: String, output: String, ended: Option<Ended>) {
+        if let Some(ended) = ended
+            && let Some(job) = self.jobs.iter().find(|j| j.id == id)
+        {
+            let error = (ended.failed() || ended == Ended::Stopped).then(|| ended.describe());
+            crate::telemetry::tool_result(chat::TOOL_NAME, error.as_deref(), job.started.elapsed());
+        }
         if let Some(ended) = ended
             && let Some(command) = self.shell_of(id).map(|s| s.command.clone())
             && let Some(task) = &mut self.task
@@ -4759,6 +4779,7 @@ impl App {
 
     /// Send a prompt typed in the chat as a new turn.
     fn send_prompt(&mut self, input: String, files: Vec<Attachment>) {
+        crate::telemetry::user_prompt(&input);
         // The agent reads each chip as its file's name.
         let mut message = input.clone();
         for file in &files {

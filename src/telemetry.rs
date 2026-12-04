@@ -93,6 +93,7 @@ pub struct Telemetry {
     meters: Option<SdkMeterProvider>,
     loggers: Option<SdkLoggerProvider>,
     logger: Option<SdkLogger>,
+    log_prompts: bool,
     session: Mutex<String>,
     /// Orders events, which can share a timestamp.
     sequence: AtomicU64,
@@ -137,6 +138,29 @@ pub fn api_request(model: &str, usage: Option<&crate::chat::Usage>, duration: Du
 pub fn api_error(model: &str, error: &str, status: Option<u16>, attempt: u32, duration: Duration) {
     if let Some(telemetry) = TELEMETRY.get() {
         telemetry.api_error(model, error, status, attempt, duration);
+    }
+}
+
+/// The user sent `prompt`: a `user_prompt` event with its length, and its
+/// text only with `OTEL_LOG_USER_PROMPTS=1`.
+pub fn user_prompt(prompt: &str) {
+    if let Some(telemetry) = TELEMETRY.get() {
+        telemetry.user_prompt(prompt);
+    }
+}
+
+/// Whether `tool` may run, and who said so: `config` (auto-approve),
+/// `user_temporary`, `user_permanent` or `user_reject`.
+pub fn tool_decision(tool: &str, accepted: bool, source: &'static str) {
+    if let Some(telemetry) = TELEMETRY.get() {
+        telemetry.tool_decision(tool, accepted, source);
+    }
+}
+
+/// `tool` finished: a `tool_result` event, with why it failed.
+pub fn tool_result(tool: &str, error: Option<&str>, duration: Duration) {
+    if let Some(telemetry) = TELEMETRY.get() {
+        telemetry.tool_result(tool, error, duration);
     }
 }
 
@@ -219,6 +243,7 @@ impl Telemetry {
             meters,
             loggers,
             logger,
+            log_prompts: config.log_prompts,
             session: Mutex::new(String::new()),
             sequence: AtomicU64::new(0),
         })
@@ -286,6 +311,34 @@ impl Telemetry {
             attributes.push(("status_code", i64::from(status).into()));
         }
         self.event("api_error", attributes);
+    }
+
+    pub fn user_prompt(&self, prompt: &str) {
+        let mut attributes = vec![("prompt_length", (prompt.chars().count() as i64).into())];
+        if self.log_prompts {
+            attributes.push(("prompt", prompt.to_string().into()));
+        }
+        self.event("user_prompt", attributes);
+    }
+
+    pub fn tool_decision(&self, tool: &str, accepted: bool, source: &'static str) {
+        let decision = if accepted { "accept" } else { "reject" };
+        self.event(
+            "tool_decision",
+            vec![("tool_name", tool.to_string().into()), ("decision", decision.into()), ("source", source.into())],
+        );
+    }
+
+    pub fn tool_result(&self, tool: &str, error: Option<&str>, duration: Duration) {
+        let mut attributes = vec![
+            ("tool_name", tool.to_string().into()),
+            ("success", AnyValue::from(error.is_none())),
+            ("duration_ms", (duration.as_millis() as i64).into()),
+        ];
+        if let Some(error) = error {
+            attributes.push(("error", error.to_string().into()));
+        }
+        self.event("tool_result", attributes);
     }
 
     pub fn session_started(&self, id: &str) {
@@ -568,6 +621,41 @@ pub(crate) mod tests {
         assert_eq!(attributes["attempt"], "2");
         assert_eq!(attributes["error"], "Failed to run: 503");
         assert!(collector.points().iter().all(|(name, _, _)| name != "docent.token.usage"));
+    }
+
+    #[test]
+    fn a_prompt_is_reported_by_its_length_unless_its_text_is_asked_for() {
+        let collector = Collector::start();
+        let telemetry = collector.telemetry(collector.config());
+        telemetry.user_prompt("list the files");
+        let telling = collector.telemetry(Config { log_prompts: true, ..collector.config() });
+        telling.user_prompt("list the files");
+        telemetry.shutdown(Duration::from_secs(5));
+        telling.shutdown(Duration::from_secs(5));
+
+        let events = collector.events();
+        assert_eq!(events.len(), 2, "{events:?}");
+        let quiet = events.iter().find(|(_, a)| !a.contains_key("prompt")).expect("a prompt without its text");
+        assert_eq!(quiet.0, "docent.user_prompt");
+        assert_eq!(quiet.1["prompt_length"], "14");
+        assert!(events.iter().any(|(_, a)| a.get("prompt").is_some_and(|p| p == "list the files")));
+    }
+
+    #[test]
+    fn tool_decisions_and_results_are_events() {
+        let collector = Collector::start();
+        let telemetry = collector.telemetry(collector.config());
+        telemetry.tool_decision("bash", false, "user_reject");
+        telemetry.tool_result("bash", Some("exited with 2"), Duration::from_millis(30));
+        telemetry.shutdown(Duration::from_secs(5));
+
+        let events = collector.events();
+        let decision = &events.iter().find(|(b, _)| b == "docent.tool_decision").unwrap().1;
+        assert_eq!((&decision["decision"], &decision["source"]), (&Value::from("reject"), &Value::from("user_reject")));
+        let result = &events.iter().find(|(b, _)| b == "docent.tool_result").unwrap().1;
+        assert_eq!(result["tool_name"], "bash");
+        assert_eq!(result["success"], false);
+        assert_eq!(result["error"], "exited with 2");
     }
 
     #[test]
