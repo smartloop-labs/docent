@@ -12,6 +12,7 @@
 //! Work that isn't a file, such as a commit, comes as a shell block with
 //! no path; `commands` finds those, and the TUI runs them in the folder.
 
+use crate::lookup;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -359,7 +360,7 @@ pub fn explore_files(root: &Path, paths: &[String], budget: usize) -> Explored {
         let mut body = String::new();
         let mut shown_to = first.saturating_sub(1);
         for (i, line) in all.iter().enumerate().take(last).skip(first.saturating_sub(1)) {
-            let numbered = format!("{:>5}  {}\n", i + 1, line);
+            let numbered = lookup::numbered(i + 1, line);
             if body.len() + numbered.len() > limit {
                 break;
             }
@@ -384,10 +385,7 @@ pub fn explore_files(root: &Path, paths: &[String], budget: usize) -> Explored {
     if text.is_empty() {
         text = format!("No paths given; call `{}` with none for the overview, or with `paths` to read files.", EXPLORE_TOOL);
     } else {
-        text.push_str(
-            "\nThe numbers at the start of each line are for reference, not part of the file: leave them out of \
-             an edit's SEARCH and REPLACE lines.\n",
-        );
+        text.push_str(&format!("\n{}\n", lookup::NUMBERS_NOTE));
     }
     Explored { text: text.trim_start().to_string(), whole }
 }
@@ -779,6 +777,17 @@ impl Edit {
         let (search, replace) = at(dividers[0]);
         Edit { search, replace, splits: dividers[1..].iter().map(|&d| at(d)).collect() }
     }
+
+    /// The ways to read it, each a search and what goes in its place: as
+    /// given, split at each other divider, then each of those without the
+    /// line numbers `explore` shows, where it has them. None with an empty
+    /// search.
+    fn readings(&self) -> Vec<(String, String)> {
+        let given: Vec<(String, String)> =
+            std::iter::once((self.search.clone(), self.replace.clone())).chain(self.splits.iter().cloned()).collect();
+        let plain: Vec<(String, String)> = given.iter().filter_map(|(search, replace)| lookup::unnumbered_pair(search, replace)).collect();
+        given.into_iter().chain(plain).filter(|(search, _)| !search.trim().is_empty()).collect()
+    }
 }
 
 /// What a reply gives: its files, whole, with its edits made; the paths
@@ -1026,24 +1035,15 @@ pub fn apply_edits(old: Option<&str>, edits: &[Edit]) -> Result<String, String> 
         if edit.search.trim().is_empty() {
             return Err(format!("{which} has an empty SEARCH, and the file is there"));
         }
-        // Split more than one way, the split made is the one with the
-        // most search text found in the file; if none is, why the first
-        // couldn't be made.
-        let first = replace_once(&text, edit);
-        let best = edit
-            .splits
-            .iter()
-            .filter(|(search, _)| !search.trim().is_empty())
-            .filter_map(|(search, replace)| {
-                let other = Edit { search: search.clone(), replace: replace.clone(), splits: Vec::new() };
-                replace_once(&text, &other).ok().map(|t| (search.len(), t))
-            })
-            .chain(first.clone().ok().map(|t| (edit.search.len(), t)))
-            .max_by_key(|(len, _)| *len);
-        // The first split made, it's among them: none found, it failed.
+        // Of the ways to read it, the one with the most search text found
+        // in the file is made; if none is, why it couldn't be as given.
+        let best = most_found(edit.readings().into_iter().filter_map(|(search, replace)| {
+            let one = Edit { search, replace, splits: Vec::new() };
+            replace_exactly(&text, &one).ok().map(|t| (one.search, t))
+        }));
         text = match best {
             Some((_, t)) => t,
-            None => return Err(format!("{which}: {}", first.unwrap_err())),
+            None => return Err(format!("{which}: {}", replace_exactly(&text, edit).unwrap_err())),
         };
     }
     Ok(text)
@@ -1074,45 +1074,10 @@ pub fn plainly(why: &str) -> String {
     if which.is_empty() || which == "the change" { what } else { format!("{which}: {what}") }
 }
 
-/// `text` with `edit`'s search text, found once, replaced.
-fn replace_once(text: &str, edit: &Edit) -> Result<String, String> {
-    let found = replace_exactly(text, edit);
-    // Not found as given, it may carry the line numbers `explore` shows:
-    // without them, both sides.
-    if found.is_err()
-        && let Some(search) = unnumbered(&edit.search)
-    {
-        let replace = unnumbered(&edit.replace).unwrap_or_else(|| edit.replace.clone());
-        let plain = Edit { search, replace, splits: Vec::new() };
-        if let Ok(done) = replace_exactly(text, &plain) {
-            return Ok(done);
-        }
-    }
-    found
-}
-
-/// `text` with the line numbers `explore` puts before each line taken off
-/// (`   12  code`), when every line that isn't blank has one; else none.
-fn unnumbered(text: &str) -> Option<String> {
-    let strip = |line: &str| -> Option<String> {
-        let rest = line.trim_start();
-        let digits = rest.find(|c: char| !c.is_ascii_digit())?;
-        (digits > 0 && rest[digits..].starts_with("  ")).then(|| rest[digits + 2..].to_string())
-    };
-    let mut out = Vec::new();
-    let mut numbered = false;
-    for line in text.lines() {
-        match strip(line) {
-            Some(rest) => {
-                numbered = true;
-                out.push(rest);
-            }
-            None if line.trim().is_empty() => out.push(String::new()),
-            None => return None,
-        }
-    }
-    let ends = if text.ends_with('\n') { "\n" } else { "" };
-    numbered.then(|| out.join("\n") + ends)
+/// Of `found`, each a reading's search and what came of it, the one with
+/// the longest search: the first of those as long.
+fn most_found<T>(found: impl Iterator<Item = (String, T)>) -> Option<(String, T)> {
+    found.min_by_key(|(search, _)| std::cmp::Reverse(search.len()))
 }
 
 fn replace_exactly(text: &str, edit: &Edit) -> Result<String, String> {
@@ -1234,13 +1199,9 @@ struct Change {
 /// whole. None when it isn't found.
 fn edit_changes(text: &str, lines: &[&str], edit: &Edit) -> Option<Vec<Change>> {
     // Of the ways to read it, the one with the most search text found.
-    let numbered = unnumbered(&edit.search).map(|search| (search, unnumbered(&edit.replace).unwrap_or_else(|| edit.replace.clone())));
-    let (search, replace, found) = std::iter::once((edit.search.clone(), edit.replace.clone()))
-        .chain(edit.splits.iter().cloned())
-        .chain(numbered)
-        .filter(|(search, _)| !search.trim().is_empty())
-        .filter_map(|(search, replace)| find(text, &search).ok().map(|found| (search, replace, found)))
-        .max_by_key(|(search, ..)| search.len())?;
+    let (search, (replace, found)) = most_found(
+        edit.readings().into_iter().filter_map(|(search, replace)| find(text, &search).ok().map(|found| (search, (replace, found)))),
+    )?;
     let offset = |line: usize| lines[..line].iter().map(|l| l.len()).sum::<usize>();
     let (from, to) = match found {
         Found::Lines(from, to) => (from, to),
@@ -1478,8 +1439,11 @@ fn blocks_of(reply: &str, ended: bool) -> Vec<Block> {
         };
         // Search/replace pairs, not the file whole: an edit block.
         if body.iter().any(|l| is_search(l)) {
+            // Its closing fence left off, as small models do, it's done all
+            // the same when the reply ended and its last pair is whole.
+            let whole = ended && body.iter().rev().find(|l| is_search(l) || is_divider(l) || is_replace(l)).is_some_and(|l| is_replace(l));
             let file = File { path, content: String::new() };
-            blocks.push(Block { file, fence: at, end: i, append: false, closed: close.is_some(), edit: Some(edits(&body)) });
+            blocks.push(Block { file, fence: at, end: i, append: false, closed: close.is_some() || whole, edit: Some(edits(&body)) });
             continue;
         }
         // A block marked `edit` is never the file whole, markers or not.
@@ -2611,7 +2575,7 @@ mod tests {
 
         let read = explore_files(dir.path(), &paths(&["src/main.rs"]), DEFAULT_BUDGET);
         assert_eq!(read.whole, ["src/main.rs"]);
-        assert!(read.text.contains("`src/main.rs` (1 lines, whole)\n```rs\n    1  fn main() {}\n```"), "{}", read.text);
+        assert!(read.text.contains("`src/main.rs` (1 lines, whole)\n```rs\n    1:fn main() {}\n```"), "{}", read.text);
 
         // A big file in part, said so, and how to read on.
         let read = explore_files(dir.path(), &paths(&["src/ui.rs"]), DEFAULT_BUDGET);
@@ -2622,7 +2586,7 @@ mod tests {
 
         // By its lines.
         let read = explore_files(dir.path(), &paths(&["src/ui.rs:2000-2002"]), DEFAULT_BUDGET);
-        assert!(read.text.contains(" 2000  let value_2000 = 2000;\n 2001  let value_2001 = 2001;\n 2002  let value_2002 = 2002;\n"), "{}", read.text);
+        assert!(read.text.contains(" 2000:let value_2000 = 2000;\n 2001:let value_2001 = 2001;\n 2002:let value_2002 = 2002;\n"), "{}", read.text);
         assert!(!read.text.contains("value_1999") && !read.text.contains("value_2003"), "{}", read.text);
 
         // An absolute path inside the folder is read, as models give one.
@@ -2802,15 +2766,74 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_copied_with_a_commands_line_numbers_applies() {
+        let file = "const speed = 3;\n\nfunction tick(x) {\n  return x + speed;\n}\n";
+        let edit = |search: &str, replace: &str| format!("```edit app.js\n<<<<<<< SEARCH\n{search}\n=======\n{replace}\n>>>>>>> REPLACE\n```\n");
+        let want = "const speed = 5;\n\nfunction tick(x) {\n  return x + speed;\n}\n";
+        for reply in [
+            // explore's.
+            edit("    1:const speed = 3;\n    2:\n    3:function tick(x) {", "    1:const speed = 5;\n    2:\n    3:function tick(x) {"),
+            // explore's old style, its blank line's spaces trimmed.
+            edit("    1  const speed = 3;\n    2\n    3  function tick(x) {", "    1  const speed = 5;\n    2\n    3  function tick(x) {"),
+            // cat -n's.
+            edit("     1\tconst speed = 3;\n     2\t\n     3\tfunction tick(x) {", "const speed = 5;\n\nfunction tick(x) {"),
+            // rg's, piped and with headings.
+            edit("app.js:1:const speed = 3;\napp.js-2-\napp.js-3-function tick(x) {", "app.js:1:const speed = 5;\napp.js-2-\napp.js-3-function tick(x) {"),
+            edit("1:const speed = 3;\n2-", "1:const speed = 5;\n2-"),
+        ] {
+            let found = extract_with(&reply, true, |_| Some(file.into()));
+            assert!(found.failed.is_empty(), "{reply}: {:?}", found.failed);
+            assert_eq!(found.files[0].content, want, "{reply}");
+        }
+        // New lines in the REPLACE come with no number: the numbered ones
+        // still lose theirs, and none is written into the file.
+        let mixed = edit("    3  function tick(x) {\n    4    return x + speed;", "    3  function tick(x) {\n  x = clamp(x);\n    4    return x + speed;");
+        let found = extract_with(&mixed, true, |_| Some(file.into()));
+        assert_eq!(found.files[0].content, "const speed = 3;\n\nfunction tick(x) {\n  x = clamp(x);\n  return x + speed;\n}\n");
+        // A line of the file that only looks numbered is found as it is.
+        let found = extract_with(&edit("12:30 lunch", "13:00 lunch"), true, |_| Some("9:00 standup\n12:30 lunch\n".into()));
+        assert_eq!(found.files[0].content, "9:00 standup\n13:00 lunch\n");
+    }
+
+    #[test]
+    fn an_edit_block_left_open_at_a_finished_reply_applies() {
+        let file = "const speed = 3;\n\nfunction tick(x) {\n  return x + speed;\n}\n";
+        let pair = "```edit app.js\n<<<<<<< SEARCH\nconst speed = 3;\n=======\nconst speed = 5;\n>>>>>>> REPLACE\n";
+        let want = "const speed = 5;\n\nfunction tick(x) {\n  return x + speed;\n}\n";
+        // Its last pair whole, only its closing fence left off, as small
+        // models write it: the reply ended, so nothing's missing.
+        let found = extract_with(pair, true, |_| Some(file.into()));
+        assert!(found.cut.is_empty() && found.failed.is_empty(), "{:?} {:?}", found.cut, found.failed);
+        assert_eq!(found.files[0].content, want);
+        // So with lines after it the pairs don't take in.
+        let trailing = format!("{pair}\n    return x + speed;\n}}\n");
+        let found = extract_with(&trailing, true, |_| Some(file.into()));
+        assert!(found.cut.is_empty(), "{:?}", found.cut);
+        assert_eq!(found.files[0].content, want);
+        // Stopped at the output limit, it may be missing pairs: not made.
+        let found = extract_with(pair, false, |_| Some(file.into()));
+        assert_eq!(found.cut, ["app.js"]);
+        assert!(found.files.is_empty());
+        // Nor is one whose last pair has no REPLACE line.
+        let open = "```edit app.js\n<<<<<<< SEARCH\nconst speed = 3;\n=======\nconst speed = 5;\n";
+        let found = extract_with(open, true, |_| Some(file.into()));
+        assert_eq!(found.cut, ["app.js"]);
+        assert!(found.files.is_empty());
+    }
+
+    #[test]
     fn an_edit_with_explores_line_numbers_still_applies() {
         let file = "let a = 1;\nlet b = 2;\n\nlet c = 3;\n";
         let numbered = "```edit app.js\n<<<<<<< SEARCH\n    2  let b = 2;\n\n    4  let c = 3;\n=======\n    2  let b = 20;\n\n    4  let c = 3;\n>>>>>>> REPLACE\n```\n";
         let found = extract_with(numbered, true, |_| Some(file.into()));
         assert!(found.failed.is_empty(), "{:?}", found.failed);
         assert_eq!(found.files[0].content, "let a = 1;\nlet b = 20;\n\nlet c = 3;\n");
-        // Code that only starts with a number is left as it is.
-        assert_eq!(unnumbered("10 items\n"), None);
-        assert_eq!(unnumbered("   7  x\n"), Some("x\n".to_string()));
+        // Two numbered pairs in a block, made together, read the same way.
+        let two = "```edit app.js\n<<<<<<< SEARCH\n    1  let a = 1;\n=======\n    1  let a = 10;\n>>>>>>> REPLACE\n\
+                   <<<<<<< SEARCH\n    4  let c = 3;\n=======\n    4  let c = 30;\n>>>>>>> REPLACE\n```\n";
+        let found = extract_with(two, true, |_| Some(file.into()));
+        assert!(found.failed.is_empty(), "{:?}", found.failed);
+        assert_eq!(found.files[0].content, "let a = 10;\nlet b = 2;\n\nlet c = 30;\n");
         // The example the agent is shown applies.
         let example = EDIT_EXAMPLE.split_once("\n\n").unwrap().1;
         let app = "const speed = 3;\n\nfunction tick(x) {\n  return x + speed;\n}\n";

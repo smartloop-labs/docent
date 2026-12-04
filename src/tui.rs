@@ -8583,7 +8583,7 @@ mod tests {
         // Then the files it wants: read whole, so a reply may give them back so.
         reply(&mut app, vec![call("call_2", r#"{"paths": ["src/main.rs"]}"#)]);
         let result = last_round(&app)["content"].as_str().unwrap().to_string();
-        assert!(result.contains("    1  fn main() {}"), "{}", result);
+        assert!(result.contains("    1:fn main() {}"), "{}", result);
         let tooling = app.tooling.as_ref().unwrap();
         assert_eq!(tooling.sent.whole, ["src/main.rs"]);
         assert_eq!(app.turn.as_ref().unwrap().whole, ["src/main.rs"]);

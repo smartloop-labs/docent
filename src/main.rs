@@ -15,6 +15,7 @@ mod docent;
 mod files;
 mod framework;
 mod links;
+mod lookup;
 mod lsp;
 mod mcp;
 mod prerun;
