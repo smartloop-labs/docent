@@ -329,7 +329,7 @@ body:
 | --- | --- |
 | `user_prompt` | `prompt_length` (`prompt` when opted in) |
 | `api_request` | `model`, `duration_ms`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens` |
-| `api_error` | `model`, `error`, `status_code`, `attempt`, `duration_ms` |
+| `api_error` | `model`, `error`, `status_code`, `attempt`, `duration_ms`; the token counts above when the failed turn used any |
 | `tool_decision` | `tool_name`, `decision` (`accept`, `reject`), `source` (`config`, `user_temporary`, `user_permanent`, `user_reject`) |
 | `tool_result` | `tool_name`, `success`, `duration_ms`, `error` |
 

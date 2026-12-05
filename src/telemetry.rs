@@ -155,8 +155,9 @@ pub fn api_request(model: &str, usage: Option<&crate::chat::Usage>, duration: Du
     }
 }
 
-/// A model call failed: an `api_error` event, and the tokens it reported
-/// using before it did, which were spent all the same.
+/// A model call failed: an `api_error` event, carrying the tokens it
+/// reported using before it did, which also count in `docent.token.usage`:
+/// spent all the same, and wasted.
 pub fn api_error(
     model: &str,
     usage: Option<&crate::chat::Usage>,
@@ -166,10 +167,7 @@ pub fn api_error(
     duration: Duration,
 ) {
     if let Some(telemetry) = TELEMETRY.get() {
-        if let Some(usage) = usage {
-            telemetry.count_tokens(model, usage);
-        }
-        telemetry.api_error(model, error, status, attempt, duration);
+        telemetry.api_error(model, usage, error, status, attempt, duration);
     }
 }
 
@@ -375,7 +373,16 @@ impl Telemetry {
         );
     }
 
-    pub fn api_error(&self, model: &str, error: &str, status: Option<u16>, attempt: u32, duration: Duration) {
+    pub fn api_error(
+        &self,
+        model: &str,
+        usage: Option<&crate::chat::Usage>,
+        error: &str,
+        status: Option<u16>,
+        attempt: u32,
+        duration: Duration,
+    ) {
+        let model = usage.map(|u| u.model.as_str()).filter(|m| !m.is_empty()).unwrap_or(model);
         let mut attributes = vec![
             ("model", model.to_string().into()),
             ("error", error.to_string().into()),
@@ -384,6 +391,15 @@ impl Telemetry {
         ];
         if let Some(status) = status {
             attributes.push(("status_code", i64::from(status).into()));
+        }
+        if let Some(usage) = usage {
+            self.count_tokens(model, usage);
+            attributes.extend([
+                ("input_tokens", (usage.input as i64).into()),
+                ("output_tokens", (usage.output as i64).into()),
+                ("cache_read_tokens", (usage.cache_read as i64).into()),
+                ("cache_creation_tokens", (usage.cache_creation as i64).into()),
+            ]);
         }
         self.event("api_error", attributes);
     }
@@ -704,7 +720,7 @@ pub(crate) mod tests {
         let collector = Collector::start();
         let telemetry = collector.telemetry(collector.config());
 
-        telemetry.api_error("kimi-k2", "Failed to run: 503", Some(503), 2, Duration::from_millis(40));
+        telemetry.api_error("kimi-k2", None, "Failed to run: 503", Some(503), 2, Duration::from_millis(40));
         telemetry.shutdown(Duration::from_secs(5));
 
         let events = collector.events();
@@ -714,6 +730,7 @@ pub(crate) mod tests {
         assert_eq!(attributes["status_code"], "503");
         assert_eq!(attributes["attempt"], "2");
         assert_eq!(attributes["error"], "Failed to run: 503");
+        assert!(!attributes.contains_key("input_tokens"), "no usage, no token counts");
         assert!(collector.points().iter().all(|(name, _, _)| name != "docent.token.usage"));
     }
 
@@ -795,13 +812,16 @@ pub(crate) mod tests {
         let collector = Collector::start();
         let telemetry = collector.telemetry(collector.config());
         let usage = crate::chat::Usage { model: "kimi-k2".into(), input: 300, output: 40, ..Default::default() };
-        telemetry.count_tokens("", &usage);
-        telemetry.api_error("kimi-k2", "The model stopped answering.", None, 1, Duration::from_millis(900));
+        telemetry.api_error("", Some(&usage), "The model stopped answering.", None, 1, Duration::from_millis(900));
         telemetry.shutdown(Duration::from_secs(5));
 
         let tokens: f64 = collector.points().iter().filter(|(n, _, _)| n == "docent.token.usage").map(|(_, v, _)| v).sum();
         assert_eq!(tokens, 340.0);
-        assert_eq!(collector.events()[0].0, "docent.api_error");
+        // And on the event, so what failures wasted sums from api_error alone.
+        let (body, attributes) = &collector.events()[0];
+        assert_eq!(body, "docent.api_error");
+        assert_eq!((&attributes["input_tokens"], &attributes["output_tokens"]), (&Value::from("300"), &Value::from("40")));
+        assert_eq!(attributes["model"], "kimi-k2");
     }
 
     #[test]
