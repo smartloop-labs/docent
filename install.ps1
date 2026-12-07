@@ -54,7 +54,7 @@ function Write-Banner {
     Write-Host "  $esc[38;5;205m$full$upper$full$NC"
     Write-Host "$esc[38;5;205m$upper$full$full$full$full$full$upper$NC  $PINK$(& $render '#^^^< <^^^< <^^^^ #^^^^ #<  # ^^#^^')$NC"
     Write-Host " $esc[38;5;205m$full$esc[38;5;220m$full$esc[38;5;205m$full$esc[38;5;220m$full$esc[38;5;205m$full$NC   $PINK$(& $render '#   # #   # #     #^^^  # ^<#   #')$NC  ${MUTED}by Smartloop${NC}"
-    Write-Host " $esc[38;5;205m$full$esc[38;5;220m$full$esc[38;5;205m$full$esc[38;5;220m$full$esc[38;5;205m$full$NC   $PINK$(& $render '^^^^   ^^^   ^^^^ ^^^^^ ^   ^   ^')$NC"
+    Write-Host " $esc[38;5;205m$full$esc[38;5;220;48;5;205m$upper$esc[38;5;205m$full$esc[38;5;220;48;5;205m$upper$esc[38;5;205m$full$NC   $PINK$(& $render '^^^^   ^^^   ^^^^ ^^^^^ ^   ^   ^')$NC"
     Write-Host "$esc[38;5;205m$upper$upper$upper$upper$upper$upper$upper$NC"
     Write-Host "${MUTED}Frontier quality. Local first.${NC}"
     Write-Host ""

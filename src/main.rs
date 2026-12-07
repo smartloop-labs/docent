@@ -48,9 +48,7 @@ pub const FIRE: Slot = 220;
 
 /// Docent's mark, as the website draws it (docs.smartloop.ai, DocentMark):
 /// a lit lantern in pixels, `#` frame and `o` fire. Drawn here without the
-/// website's tile, on the terminal's own background (see [`logo`]), and
-/// with the fire down to the base: the website's frame row under it would
-/// split the glass's last cell, half fire and half frame.
+/// website's tile, on the terminal's own background (see [`logo`]).
 const LANTERN: [&str; 9] = [
     "...###...",
     "...#.#...",
@@ -59,7 +57,7 @@ const LANTERN: [&str; 9] = [
     "..#o#o#..",
     "..#o#o#..",
     "..#o#o#..",
-    "..#o#o#..",
+    "..#####..",
     ".#######.",
 ];
 
@@ -1267,17 +1265,17 @@ mod tests {
         assert_eq!(rows[0], "  █▀█");
         assert_eq!(rows[1], format!("▀█████▀  {}", super::BANNER[0]));
         assert_eq!(rows[2], format!(" █████   {}", super::BANNER[1]));
-        assert_eq!(rows[3], format!(" █████   {}", super::BANNER[2]));
+        assert_eq!(rows[3], format!(" █▀█▀█   {}", super::BANNER[2]));
         assert_eq!(rows[4], "▀▀▀▀▀▀▀");
         // On the terminal's background, the lantern pink like the wordmark.
         assert_eq!(logo[0][0], super::LogoCell { ch: ' ', fg: None, bg: None });
         assert_eq!((logo[0][2].fg, logo[0][2].bg), (Some(super::PINK), None));
         assert_eq!(logo[1][9].fg, Some(super::PINK), "the wordmark");
-        // Fire fills the glass's cells down to the base.
-        for r in [2, 3] {
-            assert_eq!((logo[r][2].ch, logo[r][2].fg, logo[r][2].bg), ('█', Some(super::FIRE), None), "row {r}");
-            assert_eq!(super::logo_ansi()[r].matches("\x1b[38;5;220m█").count(), 2, "fire is 256-color yellow, 220");
-        }
+        // Fire in both pixels of the middle row of the glass; over the frame
+        // below it.
+        assert_eq!((logo[2][2].ch, logo[2][2].fg), ('█', Some(super::FIRE)));
+        assert_eq!((logo[3][2].ch, logo[3][2].fg, logo[3][2].bg), ('▀', Some(super::FIRE), Some(super::PINK)));
+        assert_eq!(super::logo_ansi()[3].matches("\x1b[38;5;220;48;5;205m").count(), 2, "fire is 256-color yellow, 220");
         assert!(super::logo_ansi()[1].contains("\x1b[38;5;205m█"), "pink is 256-color slot 205");
     }
 
