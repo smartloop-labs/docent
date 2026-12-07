@@ -499,8 +499,6 @@ dependencies = [
  "cexpr",
  "clang-sys",
  "itertools 0.13.0",
- "log",
- "prettyplease",
  "proc-macro2",
  "quote",
  "regex",
@@ -2903,9 +2901,9 @@ checksum = "4744e383959f0db86ede514b809b1c53251889093803c05267acc7d4e7030d70"
 
 [[package]]
 name = "llama-cpp-2"
-version = "0.1.158"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a89d1d5c09794689aa6190206dd55499d8153b3669c72f2ef24a4e8ddc5ccbe"
+version = "0.1.162-pr1202.125e891"
+source = "sparse+https://dl.smartloop.ai/crates/"
+checksum = "d0f1c8df1f72ae4e30787cb7b4f45af308eed9b521234c0c9c244ac7ebc1d984"
 dependencies = [
  "enumflags2",
  "llama-cpp-sys-2",
@@ -2916,11 +2914,10 @@ dependencies = [
 
 [[package]]
 name = "llama-cpp-sys-2"
-version = "0.1.158"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "608edbeed8bcb8573d8e665f3f047e085202510b7b3d09e7fae2cfe3d80d6bec"
+version = "0.1.162-pr1202.125e891"
+source = "sparse+https://dl.smartloop.ai/crates/"
+checksum = "e4730eb4e681f16f574bc7570ed0ed9dbb4b0791dfde5f1a0231a686ffe297d0"
 dependencies = [
- "bindgen",
  "cc",
  "cmake",
  "find_cuda_helper",
@@ -5370,9 +5367,9 @@ checksum = "5b3dc8af474f516a851ff4bd12db780f948b9250ad37211e4eec0bccea54e01b"
 
 [[package]]
 name = "smartloop"
-version = "1.2.46"
+version = "1.2.47"
 source = "sparse+https://dl.smartloop.ai/crates/"
-checksum = "a5209186c39878161be8d845ad0cfa1452e5470f0942599edb3c3cfa364544e3"
+checksum = "66efda8ce101dad51e08cd21a0b60f57dc4c8fe14567b50a3a9c6c8afa7e22cb"
 dependencies = [
  "anyhow",
  "async-stream",
