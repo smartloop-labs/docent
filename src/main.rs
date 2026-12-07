@@ -35,6 +35,108 @@ pub const BANNER: [&str; 3] = [
     "▀▀▀▀   ▀▀▀   ▀▀▀▀ ▀▀▀▀▀ ▀   ▀   ▀",
 ];
 
+/// An RGB color.
+pub type Rgb = (u8, u8, u8);
+
+/// The brand pink (the avatar tile's top, docs/brand/docent-avatar.svg), and
+/// the 256-color shade nearest it for a terminal without 24-bit color.
+pub const PINK: (Rgb, u8) = ((0xf2, 0x6a, 0xae), 205);
+/// The lantern's lit panes.
+pub const GLOW: (Rgb, u8) = ((0xfa, 0xcc, 0x15), 220);
+
+/// The lantern of the avatar, one character per pixel: `#` frame, `o` lit
+/// pane. Drawn two pixels to a cell with half blocks.
+const LANTERN: [&str; 10] = [
+    "  ###  ",
+    "  # #  ",
+    "#######",
+    " ##### ",
+    " #o#o# ",
+    " #o#o# ",
+    " #o#o# ",
+    " ##### ",
+    "#######",
+    "       ",
+];
+
+/// One cell of the logo: its glyph and colors (`None`: the terminal's).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LogoCell {
+    pub ch: char,
+    pub fg: Option<(Rgb, u8)>,
+    pub bg: Option<(Rgb, u8)>,
+}
+
+/// The logo: the lantern, and the wordmark beside it, centered on it.
+pub fn logo() -> Vec<Vec<LogoCell>> {
+    let pixel = |row: &str, col: usize| match row.as_bytes()[col] {
+        b'#' => Some(PINK),
+        b'o' => Some(GLOW),
+        _ => None,
+    };
+    let plain = |ch| LogoCell { ch, fg: None, bg: None };
+    let rows = LANTERN.len() / 2;
+    let top = (rows - BANNER.len()) / 2;
+    (0..rows)
+        .map(|r| {
+            let (upper, lower) = (LANTERN[2 * r], LANTERN[2 * r + 1]);
+            let mut cells: Vec<LogoCell> = (0..upper.len())
+                .map(|c| match (pixel(upper, c), pixel(lower, c)) {
+                    (None, None) => plain(' '),
+                    (Some(a), Some(b)) if a == b => LogoCell { ch: '█', fg: Some(a), bg: None },
+                    (Some(a), Some(b)) => LogoCell { ch: '▀', fg: Some(a), bg: Some(b) },
+                    (Some(a), None) => LogoCell { ch: '▀', fg: Some(a), bg: None },
+                    (None, Some(b)) => LogoCell { ch: '▄', fg: Some(b), bg: None },
+                })
+                .collect();
+            if let Some(word) = r.checked_sub(top).and_then(|i| BANNER.get(i)) {
+                cells.extend("  ".chars().map(plain));
+                cells.extend(word.chars().map(|ch| if ch == ' ' { plain(ch) } else { LogoCell { ch, fg: Some(PINK), bg: None } }));
+            }
+            cells
+        })
+        .collect()
+}
+
+/// Whether the terminal takes 24-bit color (`COLORTERM`); else the logo is
+/// drawn in the nearest 256-color shades.
+pub fn truecolor() -> bool {
+    std::env::var("COLORTERM").is_ok_and(|v| matches!(v.as_str(), "truecolor" | "24bit"))
+}
+
+/// The logo's rows with ANSI color escapes.
+pub fn logo_ansi() -> Vec<String> {
+    let full = truecolor();
+    let code = |layer: u8, (rgb, idx): (Rgb, u8)| {
+        if full {
+            format!("\x1b[{layer}8;2;{};{};{}m", rgb.0, rgb.1, rgb.2)
+        } else {
+            format!("\x1b[{layer}8;5;{idx}m")
+        }
+    };
+    logo()
+        .iter()
+        .map(|row| {
+            let mut line = String::new();
+            for cell in row {
+                if cell.fg.is_none() && cell.bg.is_none() {
+                    line.push(cell.ch);
+                    continue;
+                }
+                if let Some(fg) = cell.fg {
+                    line.push_str(&code(3, fg));
+                }
+                if let Some(bg) = cell.bg {
+                    line.push_str(&code(4, bg));
+                }
+                line.push(cell.ch);
+                line.push_str("\x1b[0m");
+            }
+            line.trim_end().to_string()
+        })
+        .collect()
+}
+
 #[derive(Parser)]
 #[command(
     name = "docent", 
@@ -1160,6 +1262,20 @@ mod tests {
         let scanning = health(json!({ "status": "running", "queued": 0, "workspace": { "scanning": true } }));
         assert_eq!(describe_agent(&scanning, Some(&[])), "healthy");
         assert_eq!(describe_agent(&health(json!({ "status": "failed" })), None), "indexing failed");
+    }
+
+    #[test]
+    fn the_logo_is_the_lantern_beside_the_wordmark() {
+        let rows: Vec<String> =
+            super::logo().iter().map(|r| r.iter().map(|c| c.ch).collect::<String>().trim_end().to_string()).collect();
+        assert_eq!(rows[0], "  █▀█");
+        assert_eq!(rows[1], format!("▀█████▀  {}", super::BANNER[0]));
+        assert_eq!(rows[2], format!(" █████   {}", super::BANNER[1]));
+        assert_eq!(rows[3], format!(" █▀█▀█   {}", super::BANNER[2]));
+        assert_eq!(rows[4], "▀▀▀▀▀▀▀");
+        // The lit panes: yellow, the last row of them over the pink frame.
+        assert_eq!(super::logo()[2][2].fg, Some(super::GLOW));
+        assert_eq!(super::logo()[3][2], super::LogoCell { ch: '▀', fg: Some(super::GLOW), bg: Some(super::PINK) });
     }
 
     #[test]

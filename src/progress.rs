@@ -291,10 +291,10 @@ impl Checklist {
             return;
         }
         self.printed = true;
-        // The wordmark in magenta, the slot nearest the brand's pink.
+        // The lantern and the wordmark, in the brand's pink.
         self.multi.suspend(|| {
-            for row in crate::BANNER {
-                eprintln!("{}{}{}", MAGENTA, row, RESET);
+            for row in crate::logo_ansi() {
+                eprintln!("{}", row);
             }
             eprintln!();
         });
@@ -313,7 +313,6 @@ const BOLD: &str = "\x1b[1m";
 const DIM: &str = "\x1b[2m";
 const GREEN: &str = "\x1b[32m";
 const RED: &str = "\x1b[31m";
-const MAGENTA: &str = "\x1b[35m";
 const RESET: &str = "\x1b[0m";
 
 /// The accent color: ANSI blue, so the terminal's theme picks its shade as

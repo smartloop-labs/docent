@@ -5148,19 +5148,21 @@ impl App {
     /// project, the agent and the versions; first commands under them.
     ///
     /// ```text
-    /// ╭───────────────────────────────────────────────────────────────────────────╮
-    /// │                                                                           │
-    /// │ █▀▀▀▄ ▄▀▀▀▄ ▄▀▀▀▀ █▀▀▀▀ █▄  █ ▀▀█▀▀    project  notes                     │
-    /// │ █   █ █   █ █     █▀▀▀  █ ▀▄█   █      model    qwen3.5-2b +1 more        │
-    /// │ ▀▀▀▀   ▀▀▀   ▀▀▀▀ ▀▀▀▀▀ ▀   ▀   ▀      agent    ▰▰▰▱▱▱▱▱▱▱ 31% memory     │
-    /// │ Frontier quality. Local first.         account  someone@example.com       │
-    /// │ by Smartloop · ? for shortcuts                  CLI 1.0.42 · agent 1.2.10 │
-    /// │                                                                           │
-    /// │ Here are some commands to get you started                                 │
-    /// │   /login     sign in for web search and more models                       │
-    /// │   /models    pick a model; the one for your system is marked              │
-    /// │   /status    account, model, agent and versions                           │
-    /// ╰───────────────────────────────────────────────────────────────────────────╯
+    /// ╭────────────────────────────────────────────────────────────────────────────────────╮
+    /// │                                                                                    │
+    /// │   █▀█                                           project  notes                     │
+    /// │ ▀█████▀  █▀▀▀▄ ▄▀▀▀▄ ▄▀▀▀▀ █▀▀▀▀ █▄  █ ▀▀█▀▀    model    qwen3.5-2b +1 more        │
+    /// │  █████   █   █ █   █ █     █▀▀▀  █ ▀▄█   █      agent    ▰▰▰▱▱▱▱▱▱▱ 31% memory     │
+    /// │  █▀█▀█   ▀▀▀▀   ▀▀▀   ▀▀▀▀ ▀▀▀▀▀ ▀   ▀   ▀      account  someone@example.com       │
+    /// │ ▀▀▀▀▀▀▀                                                  CLI 1.0.42 · agent 1.2.10 │
+    /// │ Frontier quality. Local first.                                                     │
+    /// │ by Smartloop · ? for shortcuts                                                     │
+    /// │                                                                                    │
+    /// │ Here are some commands to get you started                                          │
+    /// │   /login     sign in for web search and more models                                │
+    /// │   /models    pick a model; the one for your system is marked                       │
+    /// │   /status    account, model, agent and versions                                    │
+    /// ╰────────────────────────────────────────────────────────────────────────────────────╯
     /// ```
     /// The agent's state at a glance: a green square when it's healthy, the
     /// spinner while it indexes or is first asked, and a red square with what's
@@ -5225,9 +5227,27 @@ impl App {
         let border = dim();
         let right = self.card_details();
         // Styled per span: the rows are taken apart into spans below.
-        let mut left: Vec<Line<'static>> = crate::BANNER
-            .iter()
-            .map(|row| Line::from(Span::styled(*row, Style::new().fg(Color::Magenta))))
+        // The lantern and the wordmark, in the brand's pink.
+        let full = crate::truecolor();
+        let color = |(rgb, idx): (crate::Rgb, u8)| if full { Color::Rgb(rgb.0, rgb.1, rgb.2) } else { Color::Indexed(idx) };
+        let mut left: Vec<Line<'static>> = crate::logo()
+            .into_iter()
+            .map(|row| {
+                Line::from(
+                    row.into_iter()
+                        .map(|cell| {
+                            let mut style = Style::new();
+                            if let Some(fg) = cell.fg {
+                                style = style.fg(color(fg));
+                            }
+                            if let Some(bg) = cell.bg {
+                                style = style.bg(color(bg));
+                            }
+                            Span::styled(cell.ch.to_string(), style)
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
             .collect();
         left.push(Line::from(Span::styled("Frontier quality. Local first.", dim())));
         left.push(Line::from(Span::styled("by Smartloop · ? for shortcuts", dim())));
@@ -9774,17 +9794,19 @@ mod tests {
         app.project = Some(("p1".into(), "Default".into()));
         let text = screen(&app, 80, 24);
         let rows: Vec<&str> = text.lines().collect();
-        // Short: the banner sits just above the prompt.
-        let banner = rows.iter().position(|r| r.contains("█▀▀▀▄ ▄▀▀▀▄")).expect(&text);
-        assert!(rows[banner].contains("project  Default"), "{}", text);
+        // Short: the banner sits just above the prompt. The lantern's top is
+        // the row above the wordmark's.
+        let banner = rows.iter().position(|r| r.contains("█▀▀▀▄ ▄▀▀▀▄")).expect(&text) - 1;
+        assert!(rows[banner].contains("█▀█") && rows[banner].contains("project  Default"), "{}", text);
         // What the project holds isn't on the card.
         assert!(!text.contains("docs ·") && !text.contains("connections"), "{}", text);
         assert!(rows[banner + 1].contains("model    …"), "{}", text);
         assert!(rows[banner + 2].contains(&format!("agent    {}", app.spinner())), "{}", text);
         assert!(rows[banner + 3].contains("account  …"), "{}", text);
-        let versions = format!("         CLI {} · agent {}", env!("CARGO_PKG_VERSION"), framework::VERSION);
-        assert!(rows[banner + 3].contains("Frontier quality. Local first."), "{}", text);
-        assert!(rows[banner + 4].contains("by Smartloop") && rows[banner + 4].contains(&versions), "{}", text);
+        let versions = format!("CLI {} · agent {}", env!("CARGO_PKG_VERSION"), framework::VERSION);
+        assert!(rows[banner + 4].contains("▀▀▀▀▀▀▀") && rows[banner + 4].contains(&versions), "{}", text);
+        assert!(rows[banner + 5].contains("Frontier quality. Local first."), "{}", text);
+        assert!(rows[banner + 6].contains("by Smartloop"), "{}", text);
 
         // Filled in as the agent and the platform answer.
         let state = |state: &str| crate::AgentState { state: state.into(), memory: Some(31), documents: 5, pending: 0 };
@@ -9814,10 +9836,10 @@ mod tests {
         let wide = screen(&app, 120, 30);
         let top = wide.lines().find(|r| r.starts_with('╭')).expect(&wide);
         assert!(top.ends_with('╮') && top.chars().count() < 100, "{}", wide);
-        assert!(rows[banner + 6].contains("Here are some commands to get you started"), "{}", text);
-        assert!(rows[banner + 7].contains("/login"), "{}", text);
+        assert!(rows[banner + 8].contains("Here are some commands to get you started"), "{}", text);
+        assert!(rows[banner + 9].contains("/login"), "{}", text);
         assert!(!text.contains("search the web"), "{}", text);
-        assert!(rows[banner - 2].starts_with('╭') && rows[banner + 10].starts_with('╰'), "{}", text);
+        assert!(rows[banner - 2].starts_with('╭') && rows[banner + 12].starts_with('╰'), "{}", text);
         for i in 0..40 {
             app.entries.push(Entry::Notice(format!("line {}", i)));
         }
