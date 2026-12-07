@@ -5153,7 +5153,7 @@ impl App {
     /// │   █▀█                                           project  notes                       │
     /// │ ▀█████▀  █▀▀▀▄ ▄▀▀▀▄ ▄▀▀▀▀ █▀▀▀▀ █▄  █ ▀▀█▀▀    model    qwen3.5-2b +1 more          │
     /// │  █████   █   █ █   █ █     █▀▀▀  █ ▀▄█   █      agent    ▰▰▰▱▱▱▱▱▱▱ 31% memory       │
-    /// │  █▀█▀█   ▀▀▀▀   ▀▀▀   ▀▀▀▀ ▀▀▀▀▀ ▀   ▀   ▀      account  someone@example.com         │
+    /// │  █████   ▀▀▀▀   ▀▀▀   ▀▀▀▀ ▀▀▀▀▀ ▀   ▀   ▀      account  someone@example.com         │
     /// │ ▀▀▀▀▀▀▀                                                  CLI 1.0.42 · agent 1.2.10   │
     /// │ Frontier quality. Local first.                                                       │
     /// │ by Smartloop · ? for shortcuts                                                       │
