@@ -35,20 +35,19 @@ pub const BANNER: [&str; 3] = [
     "▀▀▀▀   ▀▀▀   ▀▀▀▀ ▀▀▀▀▀ ▀   ▀   ▀",
 ];
 
-/// A terminal palette slot (0-15): the terminal's theme picks its shade, as
-/// it does for docent's other colors.
+/// A terminal palette slot: 0-15 the theme's own, 16-255 the 256-color
+/// palette.
 pub type Slot = u8;
 
-/// Bright magenta, the slot themes draw nearest the brand pink: the tile and
-/// the wordmark.
-pub const PINK: Slot = 13;
-/// The lantern's frame and its fire.
-pub const INK: Slot = 0;
+/// Pink, the 256-color slot nearest the brand pink: the lantern and the
+/// wordmark.
+pub const PINK: Slot = 205;
+/// The lantern's fire.
 pub const FIRE: Slot = 11;
 
 /// Docent's mark, as the website draws it (docs.smartloop.ai, DocentMark):
-/// a lit lantern in pixels, `#` frame and `o` fire, on a pink tile. The
-/// tile's side columns are left off here (see [`logo`]).
+/// a lit lantern in pixels, `#` frame and `o` fire. Drawn here without the
+/// website's tile, on the terminal's own background (see [`logo`]).
 const LANTERN: [&str; 9] = [
     "...###...",
     "...#.#...",
@@ -69,26 +68,33 @@ pub struct LogoCell {
     pub bg: Option<Slot>,
 }
 
-/// The logo: the website's lantern on its tile, two pixels to a cell (the
-/// upper one in front, the lower behind an upper half block), and the
-/// wordmark beside it, centered on it.
+/// The logo: the website's lantern, two pixels to a cell, and the
+/// wordmark beside it, centered on it, both in pink. The lantern's empty
+/// side columns are left off.
 pub fn logo() -> Vec<Vec<LogoCell>> {
     let plain = |ch| LogoCell { ch, fg: None, bg: None };
     let word = |word: &str| -> Vec<LogoCell> {
         word.chars().map(|ch| if ch == ' ' { plain(ch) } else { LogoCell { ch, fg: Some(PINK), bg: None } }).collect()
     };
     let pixel = |x: usize, y: usize| match LANTERN.get(y).map(|row| row.as_bytes()[x]) {
-        Some(b'#') => INK,
-        Some(b'o') => FIRE,
-        _ => PINK,
+        Some(b'#') => Some(PINK),
+        Some(b'o') => Some(FIRE),
+        _ => None,
+    };
+    // The upper pixel and the lower one as one cell: a full block when they
+    // match, else a half block in front of the other.
+    let cell = |upper: Option<Slot>, lower: Option<Slot>| match (upper, lower) {
+        (None, None) => plain(' '),
+        (Some(u), Some(l)) if u == l => LogoCell { ch: '█', fg: Some(u), bg: None },
+        (Some(u), l) => LogoCell { ch: '▀', fg: Some(u), bg: l },
+        (None, Some(l)) => LogoCell { ch: '▄', fg: Some(l), bg: None },
     };
     let rows = (LANTERN.len() + 1) / 2;
     let top = (rows - BANNER.len()) / 2;
     (0..rows)
         .map(|r| {
-            let mut cells: Vec<LogoCell> = (0..LANTERN[0].len())
-                .map(|x| LogoCell { ch: '▀', fg: Some(pixel(x, 2 * r)), bg: Some(pixel(x, 2 * r + 1)) })
-                .collect();
+            let mut cells: Vec<LogoCell> =
+                (1..LANTERN[0].len() - 1).map(|x| cell(pixel(x, 2 * r), pixel(x, 2 * r + 1))).collect();
             if let Some(word_row) = r.checked_sub(top).and_then(|i| BANNER.get(i)) {
                 cells.extend("  ".chars().map(plain));
                 cells.extend(word(word_row));
@@ -99,9 +105,13 @@ pub fn logo() -> Vec<Vec<LogoCell>> {
 }
 
 /// The logo's rows with ANSI color escapes (slots 0-7 as 30-37/40-47, 8-15
-/// as their bright 90-97/100-107).
+/// as their bright 90-97/100-107, the rest as 38;5/48;5).
 pub fn logo_ansi() -> Vec<String> {
-    let code = |base: u8, slot: Slot| if slot < 8 { base + slot } else { base + 60 + slot - 8 };
+    let code = |base: u8, slot: Slot| match slot {
+        0..=7 => (base + slot).to_string(),
+        8..=15 => (base + 60 + slot - 8).to_string(),
+        _ => format!("{};5;{}", base + 8, slot),
+    };
     logo()
         .iter()
         .map(|row| {
@@ -110,8 +120,7 @@ pub fn logo_ansi() -> Vec<String> {
                 match (cell.fg, cell.bg) {
                     (None, None) => line.push(cell.ch),
                     (fg, bg) => {
-                        let codes: Vec<String> =
-                            fg.map(|f| code(30, f)).into_iter().chain(bg.map(|b| code(40, b))).map(|c| c.to_string()).collect();
+                        let codes: Vec<String> = fg.map(|f| code(30, f)).into_iter().chain(bg.map(|b| code(40, b))).collect();
                         line.push_str(&format!("\x1b[{}m{}\x1b[0m", codes.join(";"), cell.ch));
                     }
                 }
@@ -1252,20 +1261,21 @@ mod tests {
     fn the_logo_is_the_lantern_beside_the_wordmark() {
         let logo = super::logo();
         let rows: Vec<String> = logo.iter().map(|r| r.iter().map(|c| c.ch).collect::<String>().trim_end().to_string()).collect();
-        let tile = "▀".repeat(9);
-        assert_eq!(rows[0], tile);
-        assert_eq!(rows[1], format!("{tile}  {}", super::BANNER[0]));
-        assert_eq!(rows[2], format!("{tile}  {}", super::BANNER[1]));
-        assert_eq!(rows[3], format!("{tile}  {}", super::BANNER[2]));
-        assert_eq!(rows[4], tile);
-        // The tile's margin, then the handle's top over its sides.
-        assert_eq!((logo[0][0].fg, logo[0][0].bg), (Some(super::PINK), Some(super::PINK)));
-        assert_eq!(logo[0][3].fg, Some(super::INK));
-        assert_eq!(logo[0][4].fg, Some(super::INK));
-        assert_eq!(logo[0][4].bg, Some(super::PINK), "the handle is open");
-        // Fire in both pixels of the middle row of the glass.
-        assert_eq!((logo[2][3].fg, logo[2][3].bg), (Some(super::FIRE), Some(super::FIRE)));
-        assert_eq!(super::logo_ansi()[2].matches("\x1b[93;103m").count(), 2, "fire is the bright yellow slot");
+        assert_eq!(rows[0], "  █▀█");
+        assert_eq!(rows[1], format!("▀█████▀  {}", super::BANNER[0]));
+        assert_eq!(rows[2], format!(" █████   {}", super::BANNER[1]));
+        assert_eq!(rows[3], format!(" █▀█▀█   {}", super::BANNER[2]));
+        assert_eq!(rows[4], "▀▀▀▀▀▀▀");
+        // On the terminal's background, the lantern pink like the wordmark.
+        assert_eq!(logo[0][0], super::LogoCell { ch: ' ', fg: None, bg: None });
+        assert_eq!((logo[0][2].fg, logo[0][2].bg), (Some(super::PINK), None));
+        assert_eq!(logo[1][9].fg, Some(super::PINK), "the wordmark");
+        // Fire in both pixels of the middle row of the glass; over the frame
+        // below it.
+        assert_eq!((logo[2][2].ch, logo[2][2].fg), ('█', Some(super::FIRE)));
+        assert_eq!((logo[3][2].ch, logo[3][2].fg, logo[3][2].bg), ('▀', Some(super::FIRE), Some(super::PINK)));
+        assert_eq!(super::logo_ansi()[3].matches("\x1b[93;48;5;205m").count(), 2, "fire is the bright yellow slot");
+        assert!(super::logo_ansi()[1].contains("\x1b[38;5;205m█"), "pink is 256-color slot 205");
     }
 
     #[test]

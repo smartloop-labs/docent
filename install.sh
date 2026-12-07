@@ -12,12 +12,11 @@ set -eu
 REPO="smartloop-ai/docent"
 
 # Colors, only when stdout is a terminal. Palette slots rather than fixed
-# shades, so the terminal's theme picks them, as it does for docent itself:
-# the logo's tile and wordmark in bright magenta, the slot nearest the brand
-# pink, the lantern in black with bright yellow fire.
+# shades, as docent itself uses: the lantern and the wordmark in 256-color
+# pink (205), the fire in the theme's bright yellow.
 if [ -t 1 ]; then
     MUTED='\033[0;2m'
-    PINK='\033[95m'
+    PINK='\033[38;5;205m'
     GREEN='\033[1;32m'
     RED='\033[0;31m'
     BOLD='\033[1m'
@@ -297,11 +296,11 @@ setup_path() {
 print_banner() {
     say ""
     if [ -n "$LOGO" ]; then
-        say "\033[95;105m▀▀▀\033[30;40m▀\033[30;105m▀\033[30;40m▀\033[95;105m▀▀▀${NC}"
-        say "\033[95;105m▀\033[30;105m▀\033[30;40m▀▀▀▀▀\033[30;105m▀\033[95;105m▀${NC}  ${PINK}█▀▀▀▄ ▄▀▀▀▄ ▄▀▀▀▀ █▀▀▀▀ █▄  █ ▀▀█▀▀${NC}"
-        say "\033[95;105m▀▀\033[30;40m▀\033[93;103m▀\033[30;40m▀\033[93;103m▀\033[30;40m▀\033[95;105m▀▀${NC}  ${PINK}█   █ █   █ █     █▀▀▀  █ ▀▄█   █${NC}  ${MUTED}by Smartloop${NC}"
-        say "\033[95;105m▀▀\033[30;40m▀\033[93;40m▀\033[30;40m▀\033[93;40m▀\033[30;40m▀\033[95;105m▀▀${NC}  ${PINK}▀▀▀▀   ▀▀▀   ▀▀▀▀ ▀▀▀▀▀ ▀   ▀   ▀${NC}"
-        say "\033[95;105m▀\033[30;105m▀▀▀▀▀▀▀\033[95;105m▀${NC}"
+        say "  \033[38;5;205m█▀█${NC}"
+        say "\033[38;5;205m▀█████▀${NC}  ${PINK}█▀▀▀▄ ▄▀▀▀▄ ▄▀▀▀▀ █▀▀▀▀ █▄  █ ▀▀█▀▀${NC}"
+        say " \033[38;5;205m█\033[93m█\033[38;5;205m█\033[93m█\033[38;5;205m█${NC}   ${PINK}█   █ █   █ █     █▀▀▀  █ ▀▄█   █${NC}  ${MUTED}by Smartloop${NC}"
+        say " \033[38;5;205m█\033[93;48;5;205m▀\033[38;5;205m█\033[93;48;5;205m▀\033[38;5;205m█${NC}   ${PINK}▀▀▀▀   ▀▀▀   ▀▀▀▀ ▀▀▀▀▀ ▀   ▀   ▀${NC}"
+        say "\033[38;5;205m▀▀▀▀▀▀▀${NC}"
     else
         say "█▀▀▀▄ ▄▀▀▀▄ ▄▀▀▀▀ █▀▀▀▀ █▄  █ ▀▀█▀▀"
         say "█   █ █   █ █     █▀▀▀  █ ▀▄█   █  by Smartloop"

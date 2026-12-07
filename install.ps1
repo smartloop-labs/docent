@@ -30,9 +30,9 @@ $InstallDir = if ($env:SMARTLOOP_CLI_INSTALL_DIR) {
 # on Windows 10+ do too once VT processing is on, which it is by default.
 $esc = [char]27
 $MUTED = "$esc[0;2m"; $GREEN = "$esc[1;32m"
-# The logo, in palette slots: the tile and wordmark bright magenta, the
-# slot nearest the brand pink, the lantern black with bright yellow fire.
-$PINK = "$esc[95m"
+# The logo, in palette slots: the lantern and the wordmark 256-color pink
+# (205), the fire the theme's bright yellow.
+$PINK = "$esc[38;5;205m"
 $BOLD = "$esc[1m"; $NC = "$esc[0m"
 
 function Write-Banner {
@@ -51,11 +51,11 @@ function Write-Banner {
     }
 
     Write-Host ""
-    Write-Host "$esc[95;105m$upper$upper$upper$esc[30;40m$upper$esc[30;105m$upper$esc[30;40m$upper$esc[95;105m$upper$upper$upper$NC"
-    Write-Host "$esc[95;105m$upper$esc[30;105m$upper$esc[30;40m$upper$upper$upper$upper$upper$esc[30;105m$upper$esc[95;105m$upper$NC  $PINK$(& $render '#^^^< <^^^< <^^^^ #^^^^ #<  # ^^#^^')$NC"
-    Write-Host "$esc[95;105m$upper$upper$esc[30;40m$upper$esc[93;103m$upper$esc[30;40m$upper$esc[93;103m$upper$esc[30;40m$upper$esc[95;105m$upper$upper$NC  $PINK$(& $render '#   # #   # #     #^^^  # ^<#   #')$NC  ${MUTED}by Smartloop${NC}"
-    Write-Host "$esc[95;105m$upper$upper$esc[30;40m$upper$esc[93;40m$upper$esc[30;40m$upper$esc[93;40m$upper$esc[30;40m$upper$esc[95;105m$upper$upper$NC  $PINK$(& $render '^^^^   ^^^   ^^^^ ^^^^^ ^   ^   ^')$NC"
-    Write-Host "$esc[95;105m$upper$esc[30;105m$upper$upper$upper$upper$upper$upper$upper$esc[95;105m$upper$NC"
+    Write-Host "  $esc[38;5;205m$full$upper$full$NC"
+    Write-Host "$esc[38;5;205m$upper$full$full$full$full$full$upper$NC  $PINK$(& $render '#^^^< <^^^< <^^^^ #^^^^ #<  # ^^#^^')$NC"
+    Write-Host " $esc[38;5;205m$full$esc[93m$full$esc[38;5;205m$full$esc[93m$full$esc[38;5;205m$full$NC   $PINK$(& $render '#   # #   # #     #^^^  # ^<#   #')$NC  ${MUTED}by Smartloop${NC}"
+    Write-Host " $esc[38;5;205m$full$esc[93;48;5;205m$upper$esc[38;5;205m$full$esc[93;48;5;205m$upper$esc[38;5;205m$full$NC   $PINK$(& $render '^^^^   ^^^   ^^^^ ^^^^^ ^   ^   ^')$NC"
+    Write-Host "$esc[38;5;205m$upper$upper$upper$upper$upper$upper$upper$NC"
     Write-Host "${MUTED}Frontier quality. Local first.${NC}"
     Write-Host ""
     Write-Host "${MUTED}Version: ${NC}$Version"

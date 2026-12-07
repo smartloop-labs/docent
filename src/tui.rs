@@ -5148,21 +5148,21 @@ impl App {
     /// project, the agent and the versions; first commands under them.
     ///
     /// ```text
-    /// ╭────────────────────────────────────────────────────────────────────────────────────────╮
-    /// │                                                                                        │
-    /// │ ▀▀▀▀▀▀▀▀▀                                         project  notes                       │
-    /// │ ▀▀▀▀▀▀▀▀▀  █▀▀▀▄ ▄▀▀▀▄ ▄▀▀▀▀ █▀▀▀▀ █▄  █ ▀▀█▀▀    model    qwen3.5-2b +1 more          │
-    /// │ ▀▀▀▀▀▀▀▀▀  █   █ █   █ █     █▀▀▀  █ ▀▄█   █      agent    ▰▰▰▱▱▱▱▱▱▱ 31% memory       │
-    /// │ ▀▀▀▀▀▀▀▀▀  ▀▀▀▀   ▀▀▀   ▀▀▀▀ ▀▀▀▀▀ ▀   ▀   ▀      account  someone@example.com         │
-    /// │ ▀▀▀▀▀▀▀▀▀                                                  CLI 1.0.42 · agent 1.2.10   │
-    /// │ Frontier quality. Local first.                                                         │
-    /// │ by Smartloop · ? for shortcuts                                                         │
-    /// │                                                                                        │
-    /// │ Here are some commands to get you started                                              │
-    /// │   /login     sign in for web search and more models                                    │
-    /// │   /models    pick a model; the one for your system is marked                           │
-    /// │   /status    account, model, agent and versions                                        │
-    /// ╰────────────────────────────────────────────────────────────────────────────────────────╯
+    /// ╭──────────────────────────────────────────────────────────────────────────────────────╮
+    /// │                                                                                      │
+    /// │   █▀█                                           project  notes                       │
+    /// │ ▀█████▀  █▀▀▀▄ ▄▀▀▀▄ ▄▀▀▀▀ █▀▀▀▀ █▄  █ ▀▀█▀▀    model    qwen3.5-2b +1 more          │
+    /// │  █████   █   █ █   █ █     █▀▀▀  █ ▀▄█   █      agent    ▰▰▰▱▱▱▱▱▱▱ 31% memory       │
+    /// │  █▀█▀█   ▀▀▀▀   ▀▀▀   ▀▀▀▀ ▀▀▀▀▀ ▀   ▀   ▀      account  someone@example.com         │
+    /// │ ▀▀▀▀▀▀▀                                                  CLI 1.0.42 · agent 1.2.10   │
+    /// │ Frontier quality. Local first.                                                       │
+    /// │ by Smartloop · ? for shortcuts                                                       │
+    /// │                                                                                      │
+    /// │ Here are some commands to get you started                                            │
+    /// │   /login     sign in for web search and more models                                  │
+    /// │   /models    pick a model; the one for your system is marked                         │
+    /// │   /status    account, model, agent and versions                                      │
+    /// ╰──────────────────────────────────────────────────────────────────────────────────────╯
     /// ```
     /// The agent's state at a glance: a green square when it's healthy, the
     /// spinner while it indexes or is first asked, and a red square with what's
@@ -5227,7 +5227,7 @@ impl App {
         let border = dim();
         let right = self.card_details();
         // Styled per span: the rows are taken apart into spans below.
-        // The lantern on its tile and the wordmark, in palette slots.
+        // The lantern and the wordmark, in palette slots.
         let color = Color::Indexed;
         let mut left: Vec<Line<'static>> = crate::logo()
             .into_iter()
@@ -9796,14 +9796,14 @@ mod tests {
         // Short: the banner sits just above the prompt. The lantern's top is
         // the row above the wordmark's.
         let banner = rows.iter().position(|r| r.contains("█▀▀▀▄ ▄▀▀▀▄")).expect(&text) - 1;
-        assert!(rows[banner].contains("▀▀▀▀▀▀▀▀▀") && rows[banner].contains("project  Default"), "{}", text);
+        assert!(rows[banner].contains("█▀█") && rows[banner].contains("project  Default"), "{}", text);
         // What the project holds isn't on the card.
         assert!(!text.contains("docs ·") && !text.contains("connections"), "{}", text);
         assert!(rows[banner + 1].contains("model    …"), "{}", text);
         assert!(rows[banner + 2].contains(&format!("agent    {}", app.spinner())), "{}", text);
         assert!(rows[banner + 3].contains("account  …"), "{}", text);
         let versions = format!("CLI {} · agent {}", env!("CARGO_PKG_VERSION"), framework::VERSION);
-        assert!(rows[banner + 4].contains("▀▀▀▀▀▀▀▀▀") && rows[banner + 4].contains(&versions), "{}", text);
+        assert!(rows[banner + 4].contains("▀▀▀▀▀▀▀") && rows[banner + 4].contains(&versions), "{}", text);
         assert!(rows[banner + 5].contains("Frontier quality. Local first."), "{}", text);
         assert!(rows[banner + 6].contains("by Smartloop"), "{}", text);
 
@@ -9855,8 +9855,8 @@ mod tests {
         let text = screen(&app, 80, 30);
         let rows: Vec<&str> = text.lines().collect();
         let banner = rows.iter().position(|r| r.contains("█▀▀▀▄ ▄▀▀▀▄")).expect(&text) - 1;
-        assert!(rows[banner].contains("▀▀▀▀▀▀▀▀▀") && !rows[banner].contains("project"), "{}", text);
-        assert!(rows[banner + 1].contains("▀▀▀▀▀▀▀▀▀  █▀▀▀▄ ▄▀▀▀▄"), "{}", text);
+        assert!(rows[banner].contains("█▀█") && !rows[banner].contains("project"), "{}", text);
+        assert!(rows[banner + 1].contains("▀█████▀  █▀▀▀▄ ▄▀▀▀▄"), "{}", text);
         assert!(rows[banner + 5].contains("Frontier quality. Local first."), "{}", text);
         assert!(rows[banner + 8].contains("project  Default"), "{}", text);
     }
@@ -9935,6 +9935,7 @@ mod tests {
         let buffer = terminal.backend().buffer();
         let color = |c: Color| match c {
             Color::Rgb(r, g, b) => format!("#{:02x}{:02x}{:02x}", r, g, b),
+            Color::Indexed(205) => "#ff5faf".to_string(),
             Color::Indexed(169) => "#e55d9c".to_string(),
             Color::Indexed(147) => "#b1b9f9".to_string(),
             Color::Reset => String::new(),
