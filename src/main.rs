@@ -35,59 +35,57 @@ pub const BANNER: [&str; 3] = [
     "▀▀▀▀   ▀▀▀   ▀▀▀▀ ▀▀▀▀▀ ▀   ▀   ▀",
 ];
 
-/// An RGB color.
-pub type Rgb = (u8, u8, u8);
+/// A terminal palette slot (0-15): the terminal's theme picks its shade, as
+/// it does for docent's other colors.
+pub type Slot = u8;
 
-/// The brand pink (the avatar tile's top, docs/brand/docent-avatar.svg), and
-/// the 256-color shade nearest it for a terminal without 24-bit color.
-pub const PINK: (Rgb, u8) = ((0xf2, 0x6a, 0xae), 205);
-/// The lantern's lit panes.
-pub const GLOW: (Rgb, u8) = ((0xfa, 0xcc, 0x15), 220);
+/// Bright magenta, the slot themes draw nearest the brand pink: the tile and
+/// the wordmark.
+pub const PINK: Slot = 13;
+/// The lantern's frame and its fire.
+pub const INK: Slot = 0;
+pub const FIRE: Slot = 11;
 
-/// The lantern of the avatar, one character per pixel: `#` frame, `o` lit
-/// pane. Drawn two pixels to a cell with half blocks.
-const LANTERN: [&str; 10] = [
-    "  ###  ",
-    "  # #  ",
-    "#######",
-    " ##### ",
-    " #o#o# ",
-    " #o#o# ",
-    " #o#o# ",
-    " ##### ",
-    "#######",
-    "       ",
+/// Docent's mark, as the website draws it (docs.smartloop.ai, DocentMark):
+/// a lit lantern in pixels, `#` frame and `o` fire, on a pink tile. The
+/// tile's side columns are left off here (see [`logo`]).
+const LANTERN: [&str; 9] = [
+    "...###...",
+    "...#.#...",
+    ".#######.",
+    "..#####..",
+    "..#o#o#..",
+    "..#o#o#..",
+    "..#o#o#..",
+    "..#####..",
+    ".#######.",
 ];
 
 /// One cell of the logo: its glyph and colors (`None`: the terminal's).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LogoCell {
     pub ch: char,
-    pub fg: Option<(Rgb, u8)>,
-    pub bg: Option<(Rgb, u8)>,
+    pub fg: Option<Slot>,
+    pub bg: Option<Slot>,
 }
 
-/// The logo: the lantern, and the wordmark beside it, centered on it.
+/// The logo: the lantern on its tile, two pixels to a cell (the upper one in
+/// front, the lower behind an upper half block), and the wordmark beside it,
+/// centered on it. The tile goes without the website's side margins, a
+/// column each, so the welcome card keeps its two columns in 80.
 pub fn logo() -> Vec<Vec<LogoCell>> {
-    let pixel = |row: &str, col: usize| match row.as_bytes()[col] {
-        b'#' => Some(PINK),
-        b'o' => Some(GLOW),
-        _ => None,
+    let pixel = |x: usize, y: usize| match LANTERN.get(y).map(|row| row.as_bytes()[x]) {
+        Some(b'#') => INK,
+        Some(b'o') => FIRE,
+        _ => PINK,
     };
     let plain = |ch| LogoCell { ch, fg: None, bg: None };
-    let rows = LANTERN.len() / 2;
+    let rows = (LANTERN.len() + 1) / 2;
     let top = (rows - BANNER.len()) / 2;
     (0..rows)
         .map(|r| {
-            let (upper, lower) = (LANTERN[2 * r], LANTERN[2 * r + 1]);
-            let mut cells: Vec<LogoCell> = (0..upper.len())
-                .map(|c| match (pixel(upper, c), pixel(lower, c)) {
-                    (None, None) => plain(' '),
-                    (Some(a), Some(b)) if a == b => LogoCell { ch: '█', fg: Some(a), bg: None },
-                    (Some(a), Some(b)) => LogoCell { ch: '▀', fg: Some(a), bg: Some(b) },
-                    (Some(a), None) => LogoCell { ch: '▀', fg: Some(a), bg: None },
-                    (None, Some(b)) => LogoCell { ch: '▄', fg: Some(b), bg: None },
-                })
+            let mut cells: Vec<LogoCell> = (1..LANTERN[0].len() - 1)
+                .map(|x| LogoCell { ch: '▀', fg: Some(pixel(x, 2 * r)), bg: Some(pixel(x, 2 * r + 1)) })
                 .collect();
             if let Some(word) = r.checked_sub(top).and_then(|i| BANNER.get(i)) {
                 cells.extend("  ".chars().map(plain));
@@ -98,39 +96,23 @@ pub fn logo() -> Vec<Vec<LogoCell>> {
         .collect()
 }
 
-/// Whether the terminal takes 24-bit color (`COLORTERM`); else the logo is
-/// drawn in the nearest 256-color shades.
-pub fn truecolor() -> bool {
-    std::env::var("COLORTERM").is_ok_and(|v| matches!(v.as_str(), "truecolor" | "24bit"))
-}
-
-/// The logo's rows with ANSI color escapes.
+/// The logo's rows with ANSI color escapes (slots 0-7 as 30-37/40-47, 8-15
+/// as their bright 90-97/100-107).
 pub fn logo_ansi() -> Vec<String> {
-    let full = truecolor();
-    let code = |layer: u8, (rgb, idx): (Rgb, u8)| {
-        if full {
-            format!("\x1b[{layer}8;2;{};{};{}m", rgb.0, rgb.1, rgb.2)
-        } else {
-            format!("\x1b[{layer}8;5;{idx}m")
-        }
-    };
+    let code = |base: u8, slot: Slot| if slot < 8 { base + slot } else { base + 60 + slot - 8 };
     logo()
         .iter()
         .map(|row| {
             let mut line = String::new();
             for cell in row {
-                if cell.fg.is_none() && cell.bg.is_none() {
-                    line.push(cell.ch);
-                    continue;
+                match (cell.fg, cell.bg) {
+                    (None, None) => line.push(cell.ch),
+                    (fg, bg) => {
+                        let codes: Vec<String> =
+                            fg.map(|f| code(30, f)).into_iter().chain(bg.map(|b| code(40, b))).map(|c| c.to_string()).collect();
+                        line.push_str(&format!("\x1b[{}m{}\x1b[0m", codes.join(";"), cell.ch));
+                    }
                 }
-                if let Some(fg) = cell.fg {
-                    line.push_str(&code(3, fg));
-                }
-                if let Some(bg) = cell.bg {
-                    line.push_str(&code(4, bg));
-                }
-                line.push(cell.ch);
-                line.push_str("\x1b[0m");
             }
             line.trim_end().to_string()
         })
@@ -1266,16 +1248,21 @@ mod tests {
 
     #[test]
     fn the_logo_is_the_lantern_beside_the_wordmark() {
-        let rows: Vec<String> =
-            super::logo().iter().map(|r| r.iter().map(|c| c.ch).collect::<String>().trim_end().to_string()).collect();
-        assert_eq!(rows[0], "  █▀█");
-        assert_eq!(rows[1], format!("▀█████▀  {}", super::BANNER[0]));
-        assert_eq!(rows[2], format!(" █████   {}", super::BANNER[1]));
-        assert_eq!(rows[3], format!(" █▀█▀█   {}", super::BANNER[2]));
-        assert_eq!(rows[4], "▀▀▀▀▀▀▀");
-        // The lit panes: yellow, the last row of them over the pink frame.
-        assert_eq!(super::logo()[2][2].fg, Some(super::GLOW));
-        assert_eq!(super::logo()[3][2], super::LogoCell { ch: '▀', fg: Some(super::GLOW), bg: Some(super::PINK) });
+        let logo = super::logo();
+        let rows: Vec<String> = logo.iter().map(|r| r.iter().map(|c| c.ch).collect::<String>().trim_end().to_string()).collect();
+        let tile = "▀".repeat(7);
+        assert_eq!(rows[0], tile);
+        assert_eq!(rows[1], format!("{tile}  {}", super::BANNER[0]));
+        assert_eq!(rows[2], format!("{tile}  {}", super::BANNER[1]));
+        assert_eq!(rows[3], format!("{tile}  {}", super::BANNER[2]));
+        assert_eq!(rows[4], tile);
+        // The handle's top over its sides, on the tile.
+        assert_eq!(logo[0][2].fg, Some(super::INK));
+        assert_eq!(logo[0][3].fg, Some(super::INK));
+        assert_eq!(logo[0][3].bg, Some(super::PINK), "the handle is open");
+        // Fire in both pixels of the middle row of the glass.
+        assert_eq!((logo[2][2].fg, logo[2][2].bg), (Some(super::FIRE), Some(super::FIRE)));
+        assert_eq!(super::logo_ansi()[2].matches("\x1b[93;103m").count(), 2, "fire is the bright yellow slot");
     }
 
     #[test]

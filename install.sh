@@ -12,25 +12,19 @@ set -eu
 REPO="smartloop-ai/docent"
 
 # Colors, only when stdout is a terminal. Palette slots rather than fixed
-# shades, so the terminal's theme picks them, as it does for docent itself;
-# the logo is the exception: the brand pink (P) with the lantern's lit panes
-# (Y, and YBP on pink), in 24-bit color where the terminal says it has it
-# (COLORTERM), else the nearest 256-color shades, as docent draws it.
+# shades, so the terminal's theme picks them, as it does for docent itself:
+# the logo's tile and wordmark in bright magenta, the slot nearest the brand
+# pink, the lantern in black with bright yellow fire.
 if [ -t 1 ]; then
     MUTED='\033[0;2m'
+    PINK='\033[95m'
     GREEN='\033[1;32m'
     RED='\033[0;31m'
     BOLD='\033[1m'
     NC='\033[0m'
-    case "${COLORTERM:-}" in
-        truecolor|24bit)
-            P='\033[38;2;242;106;174m'; Y='\033[38;2;250;204;21m'
-            YBP='\033[38;2;250;204;21;48;2;242;106;174m' ;;
-        *)
-            P='\033[38;5;205m'; Y='\033[38;5;220m'; YBP='\033[38;5;220;48;5;205m' ;;
-    esac
+    LOGO=1
 else
-    MUTED=''; GREEN=''; RED=''; BOLD=''; NC=''; P=''; Y=''; YBP=''
+    MUTED=''; PINK=''; GREEN=''; RED=''; BOLD=''; NC=''; LOGO=''
 fi
 
 # dash's echo has no -e and prints it literally, so every message goes through
@@ -302,11 +296,17 @@ setup_path() {
 
 print_banner() {
     say ""
-    say "  ${P}█▀█${NC}"
-    say "${P}▀█████▀${NC}  ${P}█▀▀▀▄ ▄▀▀▀▄ ▄▀▀▀▀ █▀▀▀▀ █▄  █ ▀▀█▀▀${NC}"
-    say " ${P}█${Y}█${P}█${Y}█${P}█${NC}   ${P}█   █ █   █ █     █▀▀▀  █ ▀▄█   █${NC}  ${MUTED}by Smartloop${NC}"
-    say " ${P}█${YBP}▀${NC}${P}█${YBP}▀${NC}${P}█${NC}   ${P}▀▀▀▀   ▀▀▀   ▀▀▀▀ ▀▀▀▀▀ ▀   ▀   ▀${NC}"
-    say "${P}▀▀▀▀▀▀▀${NC}"
+    if [ -n "$LOGO" ]; then
+        say "\033[95;105m▀▀\033[30;40m▀\033[30;105m▀\033[30;40m▀\033[95;105m▀▀${NC}"
+        say "\033[30;105m▀\033[30;40m▀▀▀▀▀\033[30;105m▀${NC}  ${PINK}█▀▀▀▄ ▄▀▀▀▄ ▄▀▀▀▀ █▀▀▀▀ █▄  █ ▀▀█▀▀${NC}"
+        say "\033[95;105m▀\033[30;40m▀\033[93;103m▀\033[30;40m▀\033[93;103m▀\033[30;40m▀\033[95;105m▀${NC}  ${PINK}█   █ █   █ █     █▀▀▀  █ ▀▄█   █${NC}  ${MUTED}by Smartloop${NC}"
+        say "\033[95;105m▀\033[30;40m▀\033[93;40m▀\033[30;40m▀\033[93;40m▀\033[30;40m▀\033[95;105m▀${NC}  ${PINK}▀▀▀▀   ▀▀▀   ▀▀▀▀ ▀▀▀▀▀ ▀   ▀   ▀${NC}"
+        say "\033[30;105m▀▀▀▀▀▀▀${NC}"
+    else
+        say "█▀▀▀▄ ▄▀▀▀▄ ▄▀▀▀▀ █▀▀▀▀ █▄  █ ▀▀█▀▀"
+        say "█   █ █   █ █     █▀▀▀  █ ▀▄█   █  by Smartloop"
+        say "▀▀▀▀   ▀▀▀   ▀▀▀▀ ▀▀▀▀▀ ▀   ▀   ▀"
+    fi
     say "${MUTED}Frontier quality. Local first.${NC}"
     say ""
     say "${MUTED}Version: ${NC}${VERSION}"

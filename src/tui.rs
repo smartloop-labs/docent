@@ -5148,21 +5148,21 @@ impl App {
     /// project, the agent and the versions; first commands under them.
     ///
     /// ```text
-    /// ╭────────────────────────────────────────────────────────────────────────────────────╮
-    /// │                                                                                    │
-    /// │   █▀█                                           project  notes                     │
-    /// │ ▀█████▀  █▀▀▀▄ ▄▀▀▀▄ ▄▀▀▀▀ █▀▀▀▀ █▄  █ ▀▀█▀▀    model    qwen3.5-2b +1 more        │
-    /// │  █████   █   █ █   █ █     █▀▀▀  █ ▀▄█   █      agent    ▰▰▰▱▱▱▱▱▱▱ 31% memory     │
-    /// │  █▀█▀█   ▀▀▀▀   ▀▀▀   ▀▀▀▀ ▀▀▀▀▀ ▀   ▀   ▀      account  someone@example.com       │
-    /// │ ▀▀▀▀▀▀▀                                                  CLI 1.0.42 · agent 1.2.10 │
-    /// │ Frontier quality. Local first.                                                     │
-    /// │ by Smartloop · ? for shortcuts                                                     │
-    /// │                                                                                    │
-    /// │ Here are some commands to get you started                                          │
-    /// │   /login     sign in for web search and more models                                │
-    /// │   /models    pick a model; the one for your system is marked                       │
-    /// │   /status    account, model, agent and versions                                    │
-    /// ╰────────────────────────────────────────────────────────────────────────────────────╯
+    /// ╭────────────────────────────────────────────────────────────────────────────────╮
+    /// │                                                                                │
+    /// │ ▀▀▀▀▀▀▀                                         project  notes                 │
+    /// │ ▀▀▀▀▀▀▀  █▀▀▀▄ ▄▀▀▀▄ ▄▀▀▀▀ █▀▀▀▀ █▄  █ ▀▀█▀▀    model    qwen3.5-2b +1 more    │
+    /// │ ▀▀▀▀▀▀▀  █   █ █   █ █     █▀▀▀  █ ▀▄█   █      agent    ▰▰▰▱▱▱▱▱▱▱ 31% memory │
+    /// │ ▀▀▀▀▀▀▀  ▀▀▀▀   ▀▀▀   ▀▀▀▀ ▀▀▀▀▀ ▀   ▀   ▀      account  someone@example.com   │
+    /// │ ▀▀▀▀▀▀▀                                              CLI 1.0.42 · agent 1.2.10 │
+    /// │ Frontier quality. Local first.                                                 │
+    /// │ by Smartloop · ? for shortcuts                                                 │
+    /// │                                                                                │
+    /// │ Here are some commands to get you started                                      │
+    /// │   /login     sign in for web search and more models                            │
+    /// │   /models    pick a model; the one for your system is marked                   │
+    /// │   /status    account, model, agent and versions                                │
+    /// ╰────────────────────────────────────────────────────────────────────────────────╯
     /// ```
     /// The agent's state at a glance: a green square when it's healthy, the
     /// spinner while it indexes or is first asked, and a red square with what's
@@ -5227,9 +5227,8 @@ impl App {
         let border = dim();
         let right = self.card_details();
         // Styled per span: the rows are taken apart into spans below.
-        // The lantern and the wordmark, in the brand's pink.
-        let full = crate::truecolor();
-        let color = |(rgb, idx): (crate::Rgb, u8)| if full { Color::Rgb(rgb.0, rgb.1, rgb.2) } else { Color::Indexed(idx) };
+        // The lantern on its tile and the wordmark, in palette slots.
+        let color = Color::Indexed;
         let mut left: Vec<Line<'static>> = crate::logo()
             .into_iter()
             .map(|row| {
@@ -9797,7 +9796,7 @@ mod tests {
         // Short: the banner sits just above the prompt. The lantern's top is
         // the row above the wordmark's.
         let banner = rows.iter().position(|r| r.contains("█▀▀▀▄ ▄▀▀▀▄")).expect(&text) - 1;
-        assert!(rows[banner].contains("█▀█") && rows[banner].contains("project  Default"), "{}", text);
+        assert!(rows[banner].contains("▀▀▀▀▀▀▀") && rows[banner].contains("project  Default"), "{}", text);
         // What the project holds isn't on the card.
         assert!(!text.contains("docs ·") && !text.contains("connections"), "{}", text);
         assert!(rows[banner + 1].contains("model    …"), "{}", text);

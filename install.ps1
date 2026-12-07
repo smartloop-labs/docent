@@ -30,9 +30,9 @@ $InstallDir = if ($env:SMARTLOOP_CLI_INSTALL_DIR) {
 # on Windows 10+ do too once VT processing is on, which it is by default.
 $esc = [char]27
 $MUTED = "$esc[0;2m"; $GREEN = "$esc[1;32m"
-# The logo: the brand pink (P) and the lantern's lit panes (Y, YBP on pink).
-$P = "$esc[38;2;242;106;174m"; $Y = "$esc[38;2;250;204;21m"
-$YBP = "$esc[38;2;250;204;21;48;2;242;106;174m"
+# The logo, in palette slots: the tile and wordmark bright magenta, the
+# slot nearest the brand pink, the lantern black with bright yellow fire.
+$PINK = "$esc[95m"
 $BOLD = "$esc[1m"; $NC = "$esc[0m"
 
 function Write-Banner {
@@ -51,11 +51,11 @@ function Write-Banner {
     }
 
     Write-Host ""
-    Write-Host "  $P$(& $render '#^#')$NC"
-    Write-Host "$P$(& $render '^#####^')$NC  $P$(& $render '#^^^< <^^^< <^^^^ #^^^^ #<  # ^^#^^')$NC"
-    Write-Host " $P$full$Y$full$P$full$Y$full$P$full$NC   $P$(& $render '#   # #   # #     #^^^  # ^<#   #')$NC  ${MUTED}by Smartloop${NC}"
-    Write-Host " $P$full$YBP$upper$NC$P$full$YBP$upper$NC$P$full$NC   $P$(& $render '^^^^   ^^^   ^^^^ ^^^^^ ^   ^   ^')$NC"
-    Write-Host "$P$(& $render '^^^^^^^')$NC"
+    Write-Host "$esc[95;105m$upper$upper$esc[30;40m$upper$esc[30;105m$upper$esc[30;40m$upper$esc[95;105m$upper$upper$NC"
+    Write-Host "$esc[30;105m$upper$esc[30;40m$upper$upper$upper$upper$upper$esc[30;105m$upper$NC  $PINK$(& $render '#^^^< <^^^< <^^^^ #^^^^ #<  # ^^#^^')$NC"
+    Write-Host "$esc[95;105m$upper$esc[30;40m$upper$esc[93;103m$upper$esc[30;40m$upper$esc[93;103m$upper$esc[30;40m$upper$esc[95;105m$upper$NC  $PINK$(& $render '#   # #   # #     #^^^  # ^<#   #')$NC  ${MUTED}by Smartloop${NC}"
+    Write-Host "$esc[95;105m$upper$esc[30;40m$upper$esc[93;40m$upper$esc[30;40m$upper$esc[93;40m$upper$esc[30;40m$upper$esc[95;105m$upper$NC  $PINK$(& $render '^^^^   ^^^   ^^^^ ^^^^^ ^   ^   ^')$NC"
+    Write-Host "$esc[30;105m$upper$upper$upper$upper$upper$upper$upper$NC"
     Write-Host "${MUTED}Frontier quality. Local first.${NC}"
     Write-Host ""
     Write-Host "${MUTED}Version: ${NC}$Version"
