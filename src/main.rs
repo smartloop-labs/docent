@@ -69,18 +69,14 @@ pub struct LogoCell {
     pub bg: Option<Slot>,
 }
 
-/// The logo: the lantern on its tile, two pixels to a cell (the upper one in
-/// front, the lower behind an upper half block), and the wordmark beside it,
-/// centered on it. The tile goes without the website's side margins, a
-/// column each. Without the lantern, the wordmark alone, for narrow screens.
-pub fn logo(lantern: bool) -> Vec<Vec<LogoCell>> {
+/// The logo: the website's lantern on its tile, two pixels to a cell (the
+/// upper one in front, the lower behind an upper half block), and the
+/// wordmark beside it, centered on it.
+pub fn logo() -> Vec<Vec<LogoCell>> {
     let plain = |ch| LogoCell { ch, fg: None, bg: None };
     let word = |word: &str| -> Vec<LogoCell> {
         word.chars().map(|ch| if ch == ' ' { plain(ch) } else { LogoCell { ch, fg: Some(PINK), bg: None } }).collect()
     };
-    if !lantern {
-        return BANNER.iter().map(|w| word(w)).collect();
-    }
     let pixel = |x: usize, y: usize| match LANTERN.get(y).map(|row| row.as_bytes()[x]) {
         Some(b'#') => INK,
         Some(b'o') => FIRE,
@@ -90,7 +86,7 @@ pub fn logo(lantern: bool) -> Vec<Vec<LogoCell>> {
     let top = (rows - BANNER.len()) / 2;
     (0..rows)
         .map(|r| {
-            let mut cells: Vec<LogoCell> = (1..LANTERN[0].len() - 1)
+            let mut cells: Vec<LogoCell> = (0..LANTERN[0].len())
                 .map(|x| LogoCell { ch: '▀', fg: Some(pixel(x, 2 * r)), bg: Some(pixel(x, 2 * r + 1)) })
                 .collect();
             if let Some(word_row) = r.checked_sub(top).and_then(|i| BANNER.get(i)) {
@@ -106,7 +102,7 @@ pub fn logo(lantern: bool) -> Vec<Vec<LogoCell>> {
 /// as their bright 90-97/100-107).
 pub fn logo_ansi() -> Vec<String> {
     let code = |base: u8, slot: Slot| if slot < 8 { base + slot } else { base + 60 + slot - 8 };
-    logo(true)
+    logo()
         .iter()
         .map(|row| {
             let mut line = String::new();
@@ -1254,20 +1250,21 @@ mod tests {
 
     #[test]
     fn the_logo_is_the_lantern_beside_the_wordmark() {
-        let logo = super::logo(true);
+        let logo = super::logo();
         let rows: Vec<String> = logo.iter().map(|r| r.iter().map(|c| c.ch).collect::<String>().trim_end().to_string()).collect();
-        let tile = "▀".repeat(7);
+        let tile = "▀".repeat(9);
         assert_eq!(rows[0], tile);
         assert_eq!(rows[1], format!("{tile}  {}", super::BANNER[0]));
         assert_eq!(rows[2], format!("{tile}  {}", super::BANNER[1]));
         assert_eq!(rows[3], format!("{tile}  {}", super::BANNER[2]));
         assert_eq!(rows[4], tile);
-        // The handle's top over its sides, on the tile.
-        assert_eq!(logo[0][2].fg, Some(super::INK));
+        // The tile's margin, then the handle's top over its sides.
+        assert_eq!((logo[0][0].fg, logo[0][0].bg), (Some(super::PINK), Some(super::PINK)));
         assert_eq!(logo[0][3].fg, Some(super::INK));
-        assert_eq!(logo[0][3].bg, Some(super::PINK), "the handle is open");
+        assert_eq!(logo[0][4].fg, Some(super::INK));
+        assert_eq!(logo[0][4].bg, Some(super::PINK), "the handle is open");
         // Fire in both pixels of the middle row of the glass.
-        assert_eq!((logo[2][2].fg, logo[2][2].bg), (Some(super::FIRE), Some(super::FIRE)));
+        assert_eq!((logo[2][3].fg, logo[2][3].bg), (Some(super::FIRE), Some(super::FIRE)));
         assert_eq!(super::logo_ansi()[2].matches("\x1b[93;103m").count(), 2, "fire is the bright yellow slot");
     }
 

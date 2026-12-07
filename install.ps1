@@ -51,11 +51,11 @@ function Write-Banner {
     }
 
     Write-Host ""
-    Write-Host "$esc[95;105m$upper$upper$esc[30;40m$upper$esc[30;105m$upper$esc[30;40m$upper$esc[95;105m$upper$upper$NC"
-    Write-Host "$esc[30;105m$upper$esc[30;40m$upper$upper$upper$upper$upper$esc[30;105m$upper$NC  $PINK$(& $render '#^^^< <^^^< <^^^^ #^^^^ #<  # ^^#^^')$NC"
-    Write-Host "$esc[95;105m$upper$esc[30;40m$upper$esc[93;103m$upper$esc[30;40m$upper$esc[93;103m$upper$esc[30;40m$upper$esc[95;105m$upper$NC  $PINK$(& $render '#   # #   # #     #^^^  # ^<#   #')$NC  ${MUTED}by Smartloop${NC}"
-    Write-Host "$esc[95;105m$upper$esc[30;40m$upper$esc[93;40m$upper$esc[30;40m$upper$esc[93;40m$upper$esc[30;40m$upper$esc[95;105m$upper$NC  $PINK$(& $render '^^^^   ^^^   ^^^^ ^^^^^ ^   ^   ^')$NC"
-    Write-Host "$esc[30;105m$upper$upper$upper$upper$upper$upper$upper$NC"
+    Write-Host "$esc[95;105m$upper$upper$upper$esc[30;40m$upper$esc[30;105m$upper$esc[30;40m$upper$esc[95;105m$upper$upper$upper$NC"
+    Write-Host "$esc[95;105m$upper$esc[30;105m$upper$esc[30;40m$upper$upper$upper$upper$upper$esc[30;105m$upper$esc[95;105m$upper$NC  $PINK$(& $render '#^^^< <^^^< <^^^^ #^^^^ #<  # ^^#^^')$NC"
+    Write-Host "$esc[95;105m$upper$upper$esc[30;40m$upper$esc[93;103m$upper$esc[30;40m$upper$esc[93;103m$upper$esc[30;40m$upper$esc[95;105m$upper$upper$NC  $PINK$(& $render '#   # #   # #     #^^^  # ^<#   #')$NC  ${MUTED}by Smartloop${NC}"
+    Write-Host "$esc[95;105m$upper$upper$esc[30;40m$upper$esc[93;40m$upper$esc[30;40m$upper$esc[93;40m$upper$esc[30;40m$upper$esc[95;105m$upper$upper$NC  $PINK$(& $render '^^^^   ^^^   ^^^^ ^^^^^ ^   ^   ^')$NC"
+    Write-Host "$esc[95;105m$upper$esc[30;105m$upper$upper$upper$upper$upper$upper$upper$esc[95;105m$upper$NC"
     Write-Host "${MUTED}Frontier quality. Local first.${NC}"
     Write-Host ""
     Write-Host "${MUTED}Version: ${NC}$Version"
