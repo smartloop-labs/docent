@@ -13,7 +13,7 @@ REPO="smartloop-ai/docent"
 
 # Colors, only when stdout is a terminal. Palette slots rather than fixed
 # shades, as docent itself uses: the lantern and the wordmark in 256-color
-# pink (205), the fire in the theme's bright yellow.
+# pink (205), the fire in 256-color yellow (220).
 if [ -t 1 ]; then
     MUTED='\033[0;2m'
     PINK='\033[38;5;205m'
@@ -298,8 +298,8 @@ print_banner() {
     if [ -n "$LOGO" ]; then
         say "  \033[38;5;205m█▀█${NC}"
         say "\033[38;5;205m▀█████▀${NC}  ${PINK}█▀▀▀▄ ▄▀▀▀▄ ▄▀▀▀▀ █▀▀▀▀ █▄  █ ▀▀█▀▀${NC}"
-        say " \033[38;5;205m█\033[93m█\033[38;5;205m█\033[93m█\033[38;5;205m█${NC}   ${PINK}█   █ █   █ █     █▀▀▀  █ ▀▄█   █${NC}  ${MUTED}by Smartloop${NC}"
-        say " \033[38;5;205m█\033[93;48;5;205m▀\033[38;5;205m█\033[93;48;5;205m▀\033[38;5;205m█${NC}   ${PINK}▀▀▀▀   ▀▀▀   ▀▀▀▀ ▀▀▀▀▀ ▀   ▀   ▀${NC}"
+        say " \033[38;5;205m█\033[38;5;220m█\033[38;5;205m█\033[38;5;220m█\033[38;5;205m█${NC}   ${PINK}█   █ █   █ █     █▀▀▀  █ ▀▄█   █${NC}  ${MUTED}by Smartloop${NC}"
+        say " \033[38;5;205m█\033[38;5;220;48;5;205m▀\033[38;5;205m█\033[38;5;220;48;5;205m▀\033[38;5;205m█${NC}   ${PINK}▀▀▀▀   ▀▀▀   ▀▀▀▀ ▀▀▀▀▀ ▀   ▀   ▀${NC}"
         say "\033[38;5;205m▀▀▀▀▀▀▀${NC}"
     else
         say "█▀▀▀▄ ▄▀▀▀▄ ▄▀▀▀▀ █▀▀▀▀ █▄  █ ▀▀█▀▀"

@@ -42,8 +42,9 @@ pub type Slot = u8;
 /// Pink, the 256-color slot nearest the brand pink: the lantern and the
 /// wordmark.
 pub const PINK: Slot = 205;
-/// The lantern's fire.
-pub const FIRE: Slot = 11;
+/// The lantern's fire: the 256-color slot nearest the website's yellow, so
+/// no theme draws it grey.
+pub const FIRE: Slot = 220;
 
 /// Docent's mark, as the website draws it (docs.smartloop.ai, DocentMark):
 /// a lit lantern in pixels, `#` frame and `o` fire. Drawn here without the
@@ -1274,7 +1275,7 @@ mod tests {
         // below it.
         assert_eq!((logo[2][2].ch, logo[2][2].fg), ('█', Some(super::FIRE)));
         assert_eq!((logo[3][2].ch, logo[3][2].fg, logo[3][2].bg), ('▀', Some(super::FIRE), Some(super::PINK)));
-        assert_eq!(super::logo_ansi()[3].matches("\x1b[93;48;5;205m").count(), 2, "fire is the bright yellow slot");
+        assert_eq!(super::logo_ansi()[3].matches("\x1b[38;5;220;48;5;205m").count(), 2, "fire is 256-color yellow, 220");
         assert!(super::logo_ansi()[1].contains("\x1b[38;5;205m█"), "pink is 256-color slot 205");
     }
 
