@@ -5367,9 +5367,9 @@ checksum = "5b3dc8af474f516a851ff4bd12db780f948b9250ad37211e4eec0bccea54e01b"
 
 [[package]]
 name = "smartloop"
-version = "1.2.47"
+version = "1.2.48"
 source = "sparse+https://dl.smartloop.ai/crates/"
-checksum = "66efda8ce101dad51e08cd21a0b60f57dc4c8fe14567b50a3a9c6c8afa7e22cb"
+checksum = "e9e2d16dfa619ca2013d9854a3d1cafba558628b219b05c1a0364dfbbb61b928"
 dependencies = [
  "anyhow",
  "async-stream",
