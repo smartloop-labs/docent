@@ -72,14 +72,20 @@ pub struct LogoCell {
 /// The logo: the lantern on its tile, two pixels to a cell (the upper one in
 /// front, the lower behind an upper half block), and the wordmark beside it,
 /// centered on it. The tile goes without the website's side margins, a
-/// column each, so the welcome card keeps its two columns in 80.
-pub fn logo() -> Vec<Vec<LogoCell>> {
+/// column each. Without the lantern, the wordmark alone, for narrow screens.
+pub fn logo(lantern: bool) -> Vec<Vec<LogoCell>> {
+    let plain = |ch| LogoCell { ch, fg: None, bg: None };
+    let word = |word: &str| -> Vec<LogoCell> {
+        word.chars().map(|ch| if ch == ' ' { plain(ch) } else { LogoCell { ch, fg: Some(PINK), bg: None } }).collect()
+    };
+    if !lantern {
+        return BANNER.iter().map(|w| word(w)).collect();
+    }
     let pixel = |x: usize, y: usize| match LANTERN.get(y).map(|row| row.as_bytes()[x]) {
         Some(b'#') => INK,
         Some(b'o') => FIRE,
         _ => PINK,
     };
-    let plain = |ch| LogoCell { ch, fg: None, bg: None };
     let rows = (LANTERN.len() + 1) / 2;
     let top = (rows - BANNER.len()) / 2;
     (0..rows)
@@ -87,9 +93,9 @@ pub fn logo() -> Vec<Vec<LogoCell>> {
             let mut cells: Vec<LogoCell> = (1..LANTERN[0].len() - 1)
                 .map(|x| LogoCell { ch: '▀', fg: Some(pixel(x, 2 * r)), bg: Some(pixel(x, 2 * r + 1)) })
                 .collect();
-            if let Some(word) = r.checked_sub(top).and_then(|i| BANNER.get(i)) {
+            if let Some(word_row) = r.checked_sub(top).and_then(|i| BANNER.get(i)) {
                 cells.extend("  ".chars().map(plain));
-                cells.extend(word.chars().map(|ch| if ch == ' ' { plain(ch) } else { LogoCell { ch, fg: Some(PINK), bg: None } }));
+                cells.extend(word(word_row));
             }
             cells
         })
@@ -100,7 +106,7 @@ pub fn logo() -> Vec<Vec<LogoCell>> {
 /// as their bright 90-97/100-107).
 pub fn logo_ansi() -> Vec<String> {
     let code = |base: u8, slot: Slot| if slot < 8 { base + slot } else { base + 60 + slot - 8 };
-    logo()
+    logo(true)
         .iter()
         .map(|row| {
             let mut line = String::new();
@@ -1248,7 +1254,7 @@ mod tests {
 
     #[test]
     fn the_logo_is_the_lantern_beside_the_wordmark() {
-        let logo = super::logo();
+        let logo = super::logo(true);
         let rows: Vec<String> = logo.iter().map(|r| r.iter().map(|c| c.ch).collect::<String>().trim_end().to_string()).collect();
         let tile = "▀".repeat(7);
         assert_eq!(rows[0], tile);
