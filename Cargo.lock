@@ -1509,7 +1509,7 @@ dependencies = [
 
 [[package]]
 name = "docent"
-version = "1.0.97"
+version = "1.0.98"
 dependencies = [
  "anyhow",
  "arboard",
