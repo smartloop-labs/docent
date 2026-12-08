@@ -2901,9 +2901,9 @@ checksum = "4744e383959f0db86ede514b809b1c53251889093803c05267acc7d4e7030d70"
 
 [[package]]
 name = "llama-cpp-2"
-version = "0.1.162-pr1202.125e891"
+version = "0.1.162-pr1202.125e891.llama.218c576"
 source = "sparse+https://dl.smartloop.ai/crates/"
-checksum = "d0f1c8df1f72ae4e30787cb7b4f45af308eed9b521234c0c9c244ac7ebc1d984"
+checksum = "3b78d8d83fd5795530e3f7b38075856014c1ec8ab8290ab34b14e9243cc9da70"
 dependencies = [
  "enumflags2",
  "llama-cpp-sys-2",
@@ -2914,9 +2914,9 @@ dependencies = [
 
 [[package]]
 name = "llama-cpp-sys-2"
-version = "0.1.162-pr1202.125e891"
+version = "0.1.162-pr1202.125e891.llama.218c576"
 source = "sparse+https://dl.smartloop.ai/crates/"
-checksum = "e4730eb4e681f16f574bc7570ed0ed9dbb4b0791dfde5f1a0231a686ffe297d0"
+checksum = "dc1184adf44cb17ee7a419c9a7b5f159293df433eeb37e36c1911357de088634"
 dependencies = [
  "cc",
  "cmake",
@@ -5367,9 +5367,9 @@ checksum = "5b3dc8af474f516a851ff4bd12db780f948b9250ad37211e4eec0bccea54e01b"
 
 [[package]]
 name = "smartloop"
-version = "1.2.50"
+version = "1.2.51"
 source = "sparse+https://dl.smartloop.ai/crates/"
-checksum = "c433d13a221c7c18a4ab98a6a334d576bf235e5d87edb836cf95de68864c559a"
+checksum = "8944996f30610771e7be7d0eb6f0c1549c6a6eace61c5eaa11657a6d5ada6383"
 dependencies = [
  "anyhow",
  "async-stream",
