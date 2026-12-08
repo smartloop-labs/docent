@@ -215,6 +215,14 @@ pub fn active(duration: Duration) {
     }
 }
 
+/// Prompt tokens no cache supplied or took. smartloop's `prompt_tokens`
+/// includes cached ones, the OpenAI way. Claude Code's `input` doesn't, so
+/// its four token types are disjoint and sum to what a turn processed.
+/// Docent reports the same way, or a summing collector counts cache twice.
+fn uncached_input(usage: &crate::chat::Usage) -> u64 {
+    usage.input.saturating_sub(usage.cache_read).saturating_sub(usage.cache_creation)
+}
+
 /// A new conversation started under `id`: later signals carry it.
 pub fn session_started(id: &str) {
     if let Some(telemetry) = TELEMETRY.get() {
@@ -344,7 +352,7 @@ impl Telemetry {
     fn count_tokens(&self, model: &str, usage: &crate::chat::Usage) {
         let model = if usage.model.is_empty() { model } else { usage.model.as_str() };
         for (kind, count) in [
-            ("input", usage.input),
+            ("input", uncached_input(usage)),
             ("output", usage.output),
             ("cacheRead", usage.cache_read),
             ("cacheCreation", usage.cache_creation),
@@ -365,7 +373,7 @@ impl Telemetry {
             vec![
                 ("model", model.into()),
                 ("duration_ms", (duration.as_millis() as i64).into()),
-                ("input_tokens", (usage.input as i64).into()),
+                ("input_tokens", (uncached_input(&usage) as i64).into()),
                 ("output_tokens", (usage.output as i64).into()),
                 ("cache_read_tokens", (usage.cache_read as i64).into()),
                 ("cache_creation_tokens", (usage.cache_creation as i64).into()),
@@ -395,7 +403,7 @@ impl Telemetry {
         if let Some(usage) = usage {
             self.count_tokens(model, usage);
             attributes.extend([
-                ("input_tokens", (usage.input as i64).into()),
+                ("input_tokens", (uncached_input(usage) as i64).into()),
                 ("output_tokens", (usage.output as i64).into()),
                 ("cache_read_tokens", (usage.cache_read as i64).into()),
                 ("cache_creation_tokens", (usage.cache_creation as i64).into()),
@@ -702,7 +710,9 @@ pub(crate) mod tests {
                 (attributes["type"].as_str().unwrap().to_string(), value)
             })
             .collect();
-        assert_eq!(tokens, HashMap::from([("input".into(), 900.0), ("output".into(), 12.0), ("cacheRead".into(), 800.0)]));
+        // input leaves out the 800 cached tokens it includes, so the types sum
+        // to the 912 the turn processed
+        assert_eq!(tokens, HashMap::from([("input".into(), 100.0), ("output".into(), 12.0), ("cacheRead".into(), 800.0)]));
 
         let events = collector.events();
         assert_eq!(events.len(), 1, "{events:?}");
@@ -713,6 +723,17 @@ pub(crate) mod tests {
         assert_eq!(attributes["model"], "kimi-k2");
         assert_eq!(attributes["duration_ms"], "1500");
         assert_eq!(attributes["cache_read_tokens"], "800");
+        assert_eq!(attributes["input_tokens"], "100");
+    }
+
+    #[test]
+    fn input_leaves_out_cached_prompt_tokens() {
+        let usage = |input, cache_read, cache_creation| crate::chat::Usage { input, cache_read, cache_creation, ..Default::default() };
+        assert_eq!(uncached_input(&usage(900, 800, 0)), 100);
+        assert_eq!(uncached_input(&usage(900, 600, 200)), 100);
+        assert_eq!(uncached_input(&usage(300, 0, 0)), 300);
+        // a provider that already leaves cache out of its input never goes below zero
+        assert_eq!(uncached_input(&usage(50, 800, 0)), 0);
     }
 
     #[test]
