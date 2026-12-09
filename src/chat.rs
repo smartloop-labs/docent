@@ -83,6 +83,35 @@ pub enum ChatEvent {
     Summary(String),
 }
 
+/// What a turn's model calls used, summed, from the agent's `chat.usage`
+/// frame: token counts and the model that answered.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// The model as the catalog names it.
+    pub model: String,
+    /// Prompt tokens, including those read from a cache.
+    pub input: u64,
+    pub output: u64,
+    /// Prompt tokens a cache supplied.
+    pub cache_read: u64,
+    /// Prompt tokens written to a cache.
+    pub cache_creation: u64,
+}
+
+impl Usage {
+    /// The usage a `chat.usage` frame reports; missing counts are zero.
+    fn from_frame(frame: &serde_json::Value) -> Self {
+        let count = |key: &str| frame[key].as_u64().unwrap_or(0);
+        Usage {
+            model: frame["model"].as_str().unwrap_or_default().to_string(),
+            input: count("prompt_tokens"),
+            output: count("completion_tokens"),
+            cache_read: count("cache_read_tokens"),
+            cache_creation: count("cache_creation_tokens"),
+        }
+    }
+}
+
 /// A finished turn's size and time.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TurnStats {
@@ -335,6 +364,22 @@ pub fn request_body(request: &Request) -> serde_json::Value {
     body
 }
 
+/// The model a `chat.status` "model" step names: "Selected kimi-k2 for the
+/// response".
+pub fn selected_model(message: &str) -> Option<String> {
+    let name = message.strip_prefix("Selected ")?.split_whitespace().next()?;
+    Some(name.to_string())
+}
+
+/// The HTTP status a failed request came back with, when it got that far.
+fn status_of(error: &async_openai::error::OpenAIError) -> Option<u16> {
+    match error {
+        async_openai::error::OpenAIError::ApiError(response) => Some(response.status_code.as_u16()),
+        async_openai::error::OpenAIError::Reqwest(e) => e.status().map(|s| s.as_u16()),
+        _ => None,
+    }
+}
+
 /// Stream one chat turn, reporting each event to `on` the moment it arrives.
 /// Returns an error message when the stream drops mid-way instead of
 /// exiting, so an interactive session can keep going after a server hiccup.
@@ -348,28 +393,37 @@ pub async fn stream_turn(
     request: &Request<'_>,
     on: &mut (dyn FnMut(ChatEvent) + Send),
 ) -> Result<TurnStats, String> {
-    match stream_turn_once(client, request, on).await {
+    match stream_turn_once(client, request, on, 1).await {
         Ok(stats) => Ok(stats),
         Err((e, 0)) => {
             on(ChatEvent::Retrying(e));
-            stream_turn_once(client, request, on).await.map_err(|(e, _)| e)
+            stream_turn_once(client, request, on, 2).await.map_err(|(e, _)| e)
         }
         Err((e, _)) => Err(e),
     }
 }
 
+/// One attempt at a turn, `attempt` counting from 1, reported to telemetry
+/// as a model call or a failed one.
 async fn stream_turn_once(
     client: &OpenAIClient<OpenAIConfig>,
     request: &Request<'_>,
     on: &mut (dyn FnMut(ChatEvent) + Send),
+    attempt: u32,
 ) -> Result<TurnStats, (String, u64)> {
     let body = request_body(request);
     let started = Instant::now();
+    // The model the agent picked, for a failure that comes before its usage.
+    let mut model = String::new();
+    let failed = |model: &str, message: String, status: Option<u16>, shown: u64| {
+        crate::telemetry::api_error(model, None, &message, status, attempt, started.elapsed());
+        (message, shown)
+    };
     let mut stream = client
         .chat()
         .create_stream_byot::<serde_json::Value, serde_json::Value>(body)
         .await
-        .map_err(|e| (format!("Failed to run: {}", e), 0))?;
+        .map_err(|e| failed(&model, format!("Failed to run: {}", e), status_of(&e), 0))?;
 
     // `shown` counts what went to `on`: a drop before any of it is retried.
     // Tool calls go to `on` only once whole, so their chunks aren't shown,
@@ -377,8 +431,11 @@ async fn stream_turn_once(
     let (mut tokens, mut shown): (u64, u64) = (0, 0);
     let mut calls = ToolCalls::default();
     let mut cut_off = false;
+    let mut usage: Option<Usage> = None;
+    // An error the agent reported in the stream, which still ends normally.
+    let mut reported: Option<String> = None;
     while let Some(event) = stream.next().await {
-        let event = event.map_err(|e| (format!("Failed to read stream: {}", e), shown))?;
+        let event = event.map_err(|e| failed(&model, format!("Failed to read stream: {}", e), status_of(&e), shown))?;
 
         match event["object"].as_str() {
             Some("chat.completion.chunk") => {
@@ -403,16 +460,25 @@ async fn stream_turn_once(
                     on(ChatEvent::Citations(citations));
                 }
             }
+            Some("chat.usage") => usage = Some(Usage::from_frame(&event)),
             Some("chat.summary") => {
                 if let Some(summary) = event["summary"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                     on(ChatEvent::Summary(summary.to_string()));
                 }
             }
             Some("chat.status") => match event["message"].as_str() {
-                Some(message) if !message.trim().is_empty() => on(ChatEvent::Status {
-                    step: event["step"].as_str().unwrap_or_default().to_string(),
-                    message: message.trim().to_string(),
-                }),
+                Some(message) if !message.trim().is_empty() => {
+                    let step = event["step"].as_str().unwrap_or_default();
+                    if step == "model"
+                        && let Some(name) = selected_model(message)
+                    {
+                        model = name;
+                    }
+                    if event["status"] == "error" {
+                        reported = Some(message.trim().to_string());
+                    }
+                    on(ChatEvent::Status { step: step.to_string(), message: message.trim().to_string() });
+                }
                 _ => {}
             },
             _ => {}
@@ -422,6 +488,10 @@ async fn stream_turn_once(
     // the reason given: the reply waits on their results.
     if !calls.is_empty() {
         on(ChatEvent::ToolCalls(calls.finish()));
+    }
+    match reported {
+        Some(error) => crate::telemetry::api_error(&model, usage.as_ref(), &error, None, attempt, started.elapsed()),
+        None => crate::telemetry::api_request(&model, usage.as_ref(), started.elapsed()),
     }
 
     Ok(TurnStats { tokens, elapsed: started.elapsed(), cut_off })
@@ -653,6 +723,17 @@ mod tests {
         // that's another project's.
         assert_eq!(making_dir_in("p2", elsewhere.path(), None), Some(elsewhere.path().to_path_buf()));
         assert_eq!(making_dir_in("p2", folder.path(), None), None);
+    }
+
+    #[test]
+    fn a_usage_frame_reads_as_the_turns_usage() {
+        let frame = json!({"object": "chat.usage", "model": "kimi-k2", "prompt_tokens": 900, "completion_tokens": 12,
+            "total_tokens": 912, "cache_read_tokens": 800, "cache_creation_tokens": 64, "max_context_tokens": 131072});
+        let usage = Usage::from_frame(&frame);
+        assert_eq!(usage, Usage { model: "kimi-k2".into(), input: 900, output: 12, cache_read: 800, cache_creation: 64 });
+        // An older agent's frame, without the cache counts or the model.
+        let older = Usage::from_frame(&json!({"object": "chat.usage", "prompt_tokens": 5, "completion_tokens": 2}));
+        assert_eq!(older, Usage { input: 5, output: 2, ..Default::default() });
     }
 
     #[test]

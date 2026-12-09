@@ -98,6 +98,7 @@ pub fn run(client: &Client, prompt: Option<String>, project: Option<String>, ses
         if enhanced {
             let _ = crossterm::execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
         }
+        crate::telemetry::shutdown();
         hook(info);
     }));
     let mut app = App::new(client.clone(), prompt, project, session);
@@ -118,6 +119,9 @@ pub fn run(client: &Client, prompt: Option<String>, project: Option<String>, ses
     ratatui::restore();
     // A chat turn may still be streaming; don't wait for it.
     runtime.shutdown_background();
+    // Herdr first: telemetry may wait on a slow collector.
+    crate::herdr::release();
+    crate::telemetry::shutdown();
     // An agent this session started goes with it, unless another session
     // still uses it.
     if crate::is_local() && framework::stop_launched() {
@@ -1445,7 +1449,10 @@ impl Tooling {
                 // Reading the project only reads: it's done at once, with
                 // no question, and what was read whole may be given back so.
                 if call.name == files::EXPLORE_TOOL {
+                    let started = Instant::now();
                     let (result, note) = self.explore(&call.arguments);
+                    let error = result.strip_prefix("Error: ").map(|e| e.lines().next().unwrap_or_default());
+                    crate::telemetry::tool_result(files::EXPLORE_TOOL, error, started.elapsed());
                     shown.push_str(&format!("\n\n{}\n", note));
                     c.result = Some(result);
                     return c;
@@ -1939,6 +1946,7 @@ impl App {
         while !self.quit {
             self.settle();
             self.send_queued();
+            crate::herdr::state(self.herdr_state());
             terminal
                 .draw(|frame| self.draw(frame))
                 .map_err(|e| format!("Failed to draw: {}", e))?;
@@ -1974,6 +1982,18 @@ impl App {
         self.stop_jobs(|_| true);
         let prompts = self.entries.iter().filter(|e| matches!(e, Entry::User(_))).count();
         Ok(Exit { session: self.session, project: self.project, prompts, resumed: false, remembered: false })
+    }
+
+    /// What Herdr shows for this pane: waiting on the user for a command's
+    /// approval or a password, answering or running a command, or idle.
+    fn herdr_state(&self) -> crate::herdr::State {
+        if self.ask.is_some() || !self.passwords.is_empty() {
+            crate::herdr::State::Blocked
+        } else if self.turn.is_some() || self.jobs.iter().any(|j| self.shell_of(j.id).is_none_or(|s| !s.background)) {
+            crate::herdr::State::Working
+        } else {
+            crate::herdr::State::Idle
+        }
     }
 
     // ----- background work -------------------------------------------------
@@ -2447,6 +2467,7 @@ impl App {
         for (path, created, added, removed) in reported {
             let what = if created { "created" } else { "updated" };
             self.entries.push(Entry::Notice(format!("  {} {} (+{} −{})", what, path, added, removed)));
+            crate::telemetry::lines_changed(added, removed);
             if let Some(task) = &mut self.task {
                 task.file(path, created, added, removed);
             }
@@ -2932,6 +2953,9 @@ impl App {
         // None waiting, the reply's tool calls that needed none may go on.
         let Some((root, commands)) = self.commands.take() else { return self.tool_round_done() };
         if self.always_run {
+            for _ in &commands {
+                crate::telemetry::tool_decision(chat::TOOL_NAME, true, "config");
+            }
             return self.run_allowed(root, commands);
         }
         // An earlier question still open is answered by this one.
@@ -2946,6 +2970,14 @@ impl App {
     fn answer_ask(&mut self, run: bool, always: bool) {
         let Some((root, commands)) = self.ask.take() else { return };
         self.entries.retain(|e| !matches!(e, Entry::Ask(..)));
+        let source = match (run, always) {
+            (false, _) => "user_reject",
+            (true, true) => "user_permanent",
+            (true, false) => "user_temporary",
+        };
+        for _ in &commands {
+            crate::telemetry::tool_decision(chat::TOOL_NAME, run, source);
+        }
         if !run {
             self.entries.push(Entry::Notice(format!("Skipped: {}", one_line(&commands))));
             self.scroll_back = 0;
@@ -3060,6 +3092,18 @@ impl App {
     /// with other commands or with files, for a few rounds only. Done, it
     /// isn't asked anything: what was printed rides with the next prompt.
     fn ran(&mut self, id: usize, project: String, output: String, ended: Option<Ended>) {
+        if let Some(ended) = ended
+            && let Some(job) = self.jobs.iter().find(|j| j.id == id)
+        {
+            let error = (ended.failed() || ended == Ended::Stopped).then(|| ended.describe());
+            crate::telemetry::tool_result(chat::TOOL_NAME, error.as_deref(), job.started.elapsed());
+            // The agent's commits carry docent's trailer (see co_authored).
+            if error.is_none()
+                && let Some(shell) = self.shell_of(id)
+            {
+                crate::telemetry::commits(shell.command.matches(CO_AUTHOR).count());
+            }
+        }
         if let Some(ended) = ended
             && let Some(command) = self.shell_of(id).map(|s| s.command.clone())
             && let Some(task) = &mut self.task
@@ -3276,6 +3320,7 @@ impl App {
                     if let Some(Entry::Reply(reply)) = self.entries.get_mut(turn.entry) {
                     match result {
                         Ok(stats) => {
+                            crate::telemetry::active(stats.elapsed);
                             self.task_tokens += stats.tokens;
                             reply.stats = Some(stats);
                             if let Some(task) = &mut self.task {
@@ -3520,12 +3565,20 @@ impl App {
         self.open_project(chosen);
     }
 
+    /// `self.session` is under way in the current project. A session counts
+    /// only once it has one, as setup may still replace the startup id.
+    fn session_began(&self) {
+        crate::telemetry::session_started(&self.session);
+        crate::herdr::session(&self.session);
+    }
+
     /// Chat in `chosen`, the project found for the folder the chat opened
     /// in.
     fn open_project(&mut self, chosen: Option<(String, String)>) {
         match chosen {
             Some(project) => {
                 self.project = Some(project);
+                self.session_began();
                 // Its folder's skills go to it, wherever the folder is.
                 self.follow_project();
                 // Read now, so a project with no model enabled says so at once.
@@ -3708,6 +3761,7 @@ impl App {
         self.entries.push(Entry::Notice(format!("Switched to project {}", project.1)));
         let id = project.0.clone();
         self.project = Some(project);
+        self.session_began();
         self.follow_project();
         self.load_models();
         self.load_skills();
@@ -3775,7 +3829,7 @@ impl App {
             }
             ChatEvent::Status { step, message } => {
                 if step == "model"
-                    && let Some(name) = selected_model(&message)
+                    && let Some(name) = chat::selected_model(&message)
                 {
                     // Fields, not model_label(): turn and reply hold self.
                     reply.model = Some(self.model_labels.get(&name).cloned().unwrap_or(name));
@@ -4713,6 +4767,7 @@ impl App {
                 self.ask = None;
                 self.tooling = None;
                 self.session = chat::new_session_id();
+                self.session_began();
                 self.scroll_back = 0;
             }
             // `!command` runs in the working directory, its output kept for
@@ -4748,6 +4803,7 @@ impl App {
 
     /// Send a prompt typed in the chat as a new turn.
     fn send_prompt(&mut self, input: String, files: Vec<Attachment>) {
+        crate::telemetry::user_prompt(&input);
         // The agent reads each chip as its file's name.
         let mut message = input.clone();
         for file in &files {
@@ -6438,11 +6494,6 @@ fn model_nudge(models: &[ModelRow]) -> Option<String> {
     })
 }
 
-fn selected_model(message: &str) -> Option<String> {
-    let name = message.strip_prefix("Selected ")?.split_whitespace().next()?;
-    Some(name.to_string())
-}
-
 /// Lines of output a `!command` shows, from its end; the agent gets more.
 const SHELL_SHOWN: usize = 20;
 
@@ -7911,6 +7962,29 @@ mod tests {
         // A fixed id for the tests, not a session asked back.
         app.resuming = false;
         app
+    }
+
+    #[test]
+    fn herdr_sees_a_question_as_blocked_and_a_command_as_working() {
+        use crate::herdr::State;
+        let mut app = app();
+        assert_eq!(app.herdr_state(), State::Idle);
+
+        app.ask = Some((std::path::PathBuf::from("."), vec!["ls".into()]));
+        assert_eq!(app.herdr_state(), State::Blocked);
+        app.ask = None;
+
+        let (reply, _answer) = std::sync::mpsc::channel();
+        app.apply(AppEvent::Password(crate::askpass::Ask { prompt: "Password:".into(), reply }));
+        assert_eq!(app.herdr_state(), State::Blocked);
+        app.passwords.clear();
+
+        let (_, _report) = app.shell_entry("cargo test".into(), false);
+        assert_eq!(app.herdr_state(), State::Working);
+        app.jobs.clear();
+        // A dev server left running in the background isn't work to wait on.
+        let _ = app.shell_entry("npm run dev".into(), true);
+        assert_eq!(app.herdr_state(), State::Idle);
     }
 
     /// A run's report with nobody listening.

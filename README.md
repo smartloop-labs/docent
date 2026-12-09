@@ -280,6 +280,63 @@ What happens on each prompt:
 
 More in the [coding docs](https://smartloop.ai/docs/coding/).
 
+### Monitoring
+
+Docent exports OpenTelemetry metrics and events when you ask it to, so an
+OTel collector, a dashboard or a local monitor can show each session working,
+waiting on you or idle, with its tokens and model. It's off unless
+`DOCENT_ENABLE_TELEMETRY=1` is set; the rest is the standard `OTEL_*`
+variables. Add this to your shell profile to have every `docent` report:
+
+```sh
+export DOCENT_ENABLE_TELEMETRY=1
+export OTEL_METRICS_EXPORTER=otlp OTEL_LOGS_EXPORTER=otlp
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf   # or http/json
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+export OTEL_METRIC_EXPORT_INTERVAL=10000            # ms; 60000 by default
+export OTEL_LOGS_EXPORT_INTERVAL=1000               # ms; how soon events go out
+```
+
+- **Where it goes:** OTLP over HTTP, `http/protobuf` unless you set
+  `http/json`; gRPC isn't supported. Per-signal endpoints
+  (`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`, `..._LOGS_ENDPOINT`), headers,
+  timeouts and `OTEL_RESOURCE_ATTRIBUTES` work as in any OTel SDK.
+- **Nothing listening:** exports fail quietly in the background and docent
+  carries on; on quit it waits at most two seconds for the last batch.
+- **Privacy:** no prompt or file content is sent. `OTEL_LOG_USER_PROMPTS=1`
+  adds the prompt text to `user_prompt` events.
+
+Every metric and event carries `session.id`. The resource has
+`service.name=docent`, `service.version` and `process.pid`, so a monitor can
+match a session to its process. Metrics are delta counters unless
+`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` says otherwise; with
+cumulative metrics in a backend such as Prometheus, where each session would
+be a series of its own, `OTEL_METRICS_INCLUDE_SESSION_ID=false` leaves it off
+the metrics (events keep it).
+
+| Metric | Attributes |
+| --- | --- |
+| `docent.session.count` | |
+| `docent.token.usage` | `type` (`input`, `output`, `cacheRead`, `cacheCreation`), `model` |
+| `docent.lines_of_code.count` | `type` (`added`, `removed`) |
+| `docent.commit.count` | |
+| `docent.active_time.total` (s) | `type` (`cli`) |
+
+Events are OTLP log records named in `event.name`, with `docent.<name>` as the
+body:
+
+| Event | Attributes |
+| --- | --- |
+| `user_prompt` | `prompt_length` (`prompt` when opted in) |
+| `api_request` | `model`, `duration_ms`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens` |
+| `api_error` | `model`, `error`, `status_code`, `attempt`, `duration_ms`; the token counts above when the failed turn used any |
+| `tool_decision` | `tool_name`, `decision` (`accept`, `reject`), `source` (`config`, `user_temporary`, `user_permanent`, `user_reject`) |
+| `tool_result` | `tool_name`, `success`, `duration_ms`, `error` |
+
+In a [Herdr](https://herdr.dev) pane, docent also tells Herdr what it's doing
+(working, waiting on your OK or a password, or idle) and which session to
+resume after a restart. Nothing to set up, and it doesn't need telemetry on.
+
 ## License
 
 Docent is source-available under the [Business Source License 1.1](LICENSE) (`BUSL-1.1`).
