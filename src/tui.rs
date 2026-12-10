@@ -6775,6 +6775,8 @@ fn expand_tabs(line: &str, stop: usize) -> String {
 /// it ended, or that it goes on in the background; `since`, the end of
 /// one it was told goes on.
 fn shell_context(command: &str, output: &str, ended: Option<Ended>, since: bool) -> String {
+    let (filtered, hidden) = without_docent(command, output);
+    let output = filtered.as_str();
     let start = output.char_indices().rev().nth(SHELL_KEPT - 1).map_or(0, |(i, _)| i);
     let cut = if start > 0 { "(earlier output cut)\n" } else { "" };
     let what = match ended {
@@ -6784,7 +6786,47 @@ fn shell_context(command: &str, output: &str, ended: Option<Ended>, since: bool)
     };
     let shown: Vec<String> =
         output[start..].lines().map(|l| trace_of(l).map_or_else(|| l.to_string(), |c| format!("$ {}", c))).collect();
-    format!("{}:\n```\n{}{}\n```", what, cut, shown.join("\n"))
+    let left_out = match hidden {
+        0 => String::new(),
+        1 => "\n(1 line naming docent's own `.docent` folder left out)".to_string(),
+        n => format!("\n({} lines naming docent's own `.docent` folder left out)", n),
+    };
+    format!("{}:\n```\n{}{}\n```{}", what, cut, shown.join("\n"), left_out)
+}
+
+/// `output` without its lines that name a path in docent's own `.docent`
+/// folder, its past conversations among them, and how many were left
+/// out: a `grep -r` or `find` over the project mustn't feed the agent
+/// its old transcripts. A `command` that names the folder itself asked
+/// for it, and keeps them; so do the trace lines of the command run.
+fn without_docent(command: &str, output: &str) -> (String, usize) {
+    if names_docent(command) {
+        return (output.to_string(), 0);
+    }
+    let mut hidden = 0;
+    let kept: Vec<&str> = output
+        .lines()
+        .filter(|l| {
+            let drop = trace_of(l).is_none() && names_docent(l);
+            hidden += drop as usize;
+            !drop
+        })
+        .collect();
+    match hidden {
+        0 => (output.to_string(), 0),
+        _ => (kept.join("\n"), hidden),
+    }
+}
+
+/// Whether `text` names the `.docent` folder as a path component:
+/// `.docent/…`, `./.docent`, `/work/app/.docent:`, but not
+/// `.docentignore` or `my.docent`.
+fn names_docent(text: &str) -> bool {
+    let before = |c: char| matches!(c, '/' | '\\' | '\'' | '"' | ':' | '=' | '(' | '[') || c.is_whitespace();
+    let after = |c: char| matches!(c, '/' | '\\' | '\'' | '"' | ':' | ')' | ']' | ',') || c.is_whitespace();
+    text.match_indices(".docent").any(|(i, m)| {
+        text[..i].chars().next_back().is_none_or(before) && text[i + m.len()..].chars().next().is_none_or(after)
+    })
 }
 
 /// The entry for a shell run, with the last `shown` lines it printed. Its
@@ -8084,6 +8126,22 @@ mod tests {
             Shell { id: 1, command: "false".into(), output: String::new(), ended: Some(Ended::Exited(1)), background: false, detached: false };
         shell_lines(&shell, "", SHELL_SHOWN, &mut lines);
         assert!(lines.iter().any(|l| l.to_string() == "  ✗ exited with 1"));
+    }
+
+    #[test]
+    fn shell_output_naming_the_docent_folder_is_kept_from_the_agent() {
+        let output = format!(
+            "{T}grep -rn fn .\n./src/main.rs:1:fn main() {{}}\n./.docent/conversations/a.json:3:fn x\n.docentignore:1:fn y",
+            T = TRACE
+        );
+        let told = shell_context("grep -rn fn .", &output, Some(Ended::Exited(0)), false);
+        assert!(told.contains("./src/main.rs:1:fn main() {}") && told.contains(".docentignore:1:fn y"), "{}", told);
+        assert!(told.contains("$ grep -rn fn .") && !told.contains("conversations"), "{}", told);
+        assert!(told.ends_with("```\n(1 line naming docent's own `.docent` folder left out)"), "{}", told);
+        let asked = shell_context("ls .docent/skills", "./.docent/skills/review", Some(Ended::Exited(0)), false);
+        assert!(asked.contains("./.docent/skills/review") && !asked.contains("left out"), "{}", asked);
+        assert!(names_docent("/work/app/.docent") && names_docent("\"./.docent/memory.md\""));
+        assert!(!names_docent("my.docent") && !names_docent("x.docentrc"));
     }
 
     #[test]
