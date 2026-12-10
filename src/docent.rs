@@ -35,6 +35,9 @@ use crate::{error_message, projects_url, request_json};
 pub const DIR: &str = ".docent";
 const MANIFEST: &str = "manifest.json";
 const SKILLS: &str = "skills";
+/// Where the agent keeps the project's conversations, one `<session>.jsonl`
+/// each, so whoever shares the folder can read them.
+const CONVERSATIONS: &str = "conversations";
 /// The folder each project is linked to on this machine, in the install dir.
 const FOLDERS: &str = "docent-folders.json";
 
@@ -468,6 +471,12 @@ pub fn linked(root: &Path) -> Option<Link> {
 pub fn folder(project: &str) -> Option<PathBuf> {
     let root = Folders::load().0.remove(project)?;
     linked(&root).is_some_and(|l| l.project == project).then_some(root)
+}
+
+/// Where `project`'s conversations are kept: `.docent/conversations/` in
+/// its folder, when it has one on this machine.
+pub fn conversations(project: &str) -> Option<PathBuf> {
+    folder(project).map(|root| root.join(DIR).join(CONVERSATIONS))
 }
 
 /// The folder a turn of `project` works in, from `here`: the project's own,

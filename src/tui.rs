@@ -2336,6 +2336,8 @@ impl App {
         let (files_dir, whole) = (sent.files_dir.clone(), sent.whole.clone());
         // The task as recorded so far, for the framework's `summarize` tool.
         let record = self.task.as_ref().map(|t| t.body(&project));
+        // Only an agent on this machine can write to the project's folder.
+        let conversations = crate::is_local().then(|| crate::docent::conversations(&project)).flatten();
         let task = tokio::spawn(async move {
             let events = tx.clone();
             let mut on = move |event| {
@@ -2366,6 +2368,7 @@ impl App {
                 tools: sent.cwd.is_some(),
                 rounds: &rounds,
                 task: record.as_ref(),
+                conversation_dir: conversations.as_deref(),
             };
             let result = chat::stream_turn(&chat, &request, &mut on).await;
             let _ = tx.send(AppEvent::TurnDone(result));
