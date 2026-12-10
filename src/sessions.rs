@@ -129,7 +129,7 @@ pub fn history(session: &str) -> Option<History> {
         return None;
     }
     let file = format!("{}.jsonl", session);
-    let in_project = project_of(session).and_then(|p| crate::docent::conversations(&p)).map(|dir| dir.join(&file));
+    let in_project = project_of(session).and_then(|p| crate::docent::conversation_dir(&p)).map(|dir| dir.join(&file));
     let path = in_project.filter(|p| p.exists()).unwrap_or_else(|| conversations().join(&file));
     let text = fs::read_to_string(&path).ok()?;
     let messages: Vec<Message> = text
@@ -239,7 +239,7 @@ mod tests {
         write_history("cli-p", &[("user", "in the home"), ("assistant", "Old.")]);
         assert_eq!(history("cli-p").unwrap().prompts(), ["in the home"]);
         // Kept in the project's `.docent/conversations/`: read from there.
-        let dir = crate::docent::conversations("p-conv").unwrap();
+        let dir = crate::docent::conversation_dir("p-conv").unwrap();
         assert_eq!(dir, root.join(".docent/conversations"));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("cli-p.jsonl"), "{\"role\":\"user\",\"content\":\"in the project\"}\n").unwrap();

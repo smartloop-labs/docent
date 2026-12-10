@@ -475,7 +475,7 @@ pub fn folder(project: &str) -> Option<PathBuf> {
 
 /// Where `project`'s conversations are kept: `.docent/conversations/` in
 /// its folder, when it has one on this machine.
-pub fn conversations(project: &str) -> Option<PathBuf> {
+pub fn conversation_dir(project: &str) -> Option<PathBuf> {
     folder(project).map(|root| root.join(DIR).join(CONVERSATIONS))
 }
 

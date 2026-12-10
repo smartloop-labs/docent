@@ -2337,7 +2337,7 @@ impl App {
         // The task as recorded so far, for the framework's `summarize` tool.
         let record = self.task.as_ref().map(|t| t.body(&project));
         // Only an agent on this machine can write to the project's folder.
-        let conversation_dir = crate::is_local().then(|| crate::docent::conversations(&project)).flatten();
+        let conversation_dir = crate::is_local().then(|| crate::docent::conversation_dir(&project)).flatten();
         let task = tokio::spawn(async move {
             let events = tx.clone();
             let mut on = move |event| {
