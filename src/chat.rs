@@ -178,6 +178,9 @@ pub struct Request<'a> {
     /// `summarize` tool sums it up, and the summary comes back as
     /// [`ChatEvent::Summary`].
     pub task: Option<&'a serde_json::Value>,
+    /// Where the agent keeps the session's conversation: the project's
+    /// `.docent/conversations/`. Without one it keeps it in its own home.
+    pub conversation_dir: Option<&'a std::path::Path>,
 }
 
 /// A tool call the reply asked for: the call's id, which its result goes
@@ -353,6 +356,9 @@ pub fn request_body(request: &Request) -> serde_json::Value {
     });
     if let Some(task) = request.task {
         body["task"] = task.clone();
+    }
+    if let Some(dir) = request.conversation_dir {
+        body["conversation_dir"] = serde_json::json!(dir);
     }
     // Docent's own tools, which it runs: they need a folder. The framework
     // adds `web_search` and `web_fetch` to whatever is sent here, on every
@@ -788,9 +794,11 @@ mod tests {
             tools: true,
             rounds: &rounds,
             task: None,
+            conversation_dir: None,
         };
         let body = request_body(&request);
         assert!(body.get("task").is_none(), "no task, none sent");
+        assert!(body.get("conversation_dir").is_none(), "no folder: the agent keeps it");
         assert_eq!(body["tool_choice"], "auto");
         assert_eq!(body["tools"][0]["type"], "function");
         assert_eq!(body["tools"][0]["function"]["name"], TOOL_NAME);
@@ -825,8 +833,26 @@ mod tests {
             tools: true,
             rounds: &[],
             task: Some(&task),
+            conversation_dir: None,
         };
         assert_eq!(request_body(&request)["task"], task);
+    }
+
+    #[test]
+    fn a_turn_names_the_folder_its_conversation_is_kept_in() {
+        let dir = std::path::Path::new("/work/app/.docent/conversations");
+        let request = Request {
+            system: None,
+            message: "hi",
+            attachments: &[],
+            project_id: "p1",
+            session_id: "s1",
+            tools: false,
+            rounds: &[],
+            task: None,
+            conversation_dir: Some(dir),
+        };
+        assert_eq!(request_body(&request)["conversation_dir"], "/work/app/.docent/conversations");
     }
 
     #[test]

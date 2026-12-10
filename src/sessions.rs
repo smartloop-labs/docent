@@ -111,6 +111,8 @@ impl History {
     }
 }
 
+/// Where the agent kept conversations before it kept them in the project's
+/// `.docent/conversations/`, and still keeps those of a folder not linked.
 fn conversations() -> PathBuf {
     if cfg!(test) {
         let name = format!("docent-conversations-{}-{:?}", std::process::id(), std::thread::current().id());
@@ -126,7 +128,9 @@ pub fn history(session: &str) -> Option<History> {
     if session.is_empty() || !session.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) || session.starts_with('.') {
         return None;
     }
-    let path = conversations().join(format!("{}.jsonl", session));
+    let file = format!("{}.jsonl", session);
+    let in_project = project_of(session).and_then(|p| crate::docent::conversation_dir(&p)).map(|dir| dir.join(&file));
+    let path = in_project.filter(|p| p.exists()).unwrap_or_else(|| conversations().join(&file));
     let text = fs::read_to_string(&path).ok()?;
     let messages: Vec<Message> = text
         .lines()
@@ -223,6 +227,23 @@ mod tests {
         assert_eq!(read.prompts(), ["add a flag"]);
         assert_eq!(read.last_reply(), Some("Fixed."));
         assert!(history("../cli-h").is_none() && history("nope").is_none());
+    }
+
+    #[test]
+    fn a_history_is_read_from_the_projects_folder_first() {
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        crate::docent::link(&root, "p-conv").unwrap();
+        remember("cli-p", "p-conv").unwrap();
+        // Kept by the agent before, in its home: still read.
+        write_history("cli-p", &[("user", "in the home"), ("assistant", "Old.")]);
+        assert_eq!(history("cli-p").unwrap().prompts(), ["in the home"]);
+        // Kept in the project's `.docent/conversations/`: read from there.
+        let dir = crate::docent::conversation_dir("p-conv").unwrap();
+        assert_eq!(dir, root.join(".docent/conversations"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("cli-p.jsonl"), "{\"role\":\"user\",\"content\":\"in the project\"}\n").unwrap();
+        assert_eq!(history("cli-p").unwrap().prompts(), ["in the project"]);
     }
 
     #[test]

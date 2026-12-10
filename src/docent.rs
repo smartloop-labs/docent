@@ -35,6 +35,9 @@ use crate::{error_message, projects_url, request_json};
 pub const DIR: &str = ".docent";
 const MANIFEST: &str = "manifest.json";
 const SKILLS: &str = "skills";
+/// Where the agent keeps the project's conversations, one `<session>.jsonl`
+/// each, so whoever shares the folder can read them.
+const CONVERSATIONS: &str = "conversations";
 /// The folder each project is linked to on this machine, in the install dir.
 const FOLDERS: &str = "docent-folders.json";
 
@@ -96,16 +99,36 @@ impl Manifest {
     fn save(&self, root: &Path) -> Result<(), String> {
         let dir = root.join(DIR);
         fs::create_dir_all(&dir).map_err(|e| format!("Failed to create {}: {}", dir.display(), e))?;
-        // The manifest holds this machine's project id: keep it out of git.
-        let ignore = dir.join(".gitignore");
-        if !ignore.exists() {
-            let _ = fs::write(&ignore, format!("{}\n", MANIFEST));
-        }
+        ignore_local(&dir);
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         let tmp = dir.join(format!("{}.tmp", MANIFEST));
         fs::write(&tmp, text + "\n").map_err(|e| format!("Failed to write {}: {}", tmp.display(), e))?;
         fs::rename(&tmp, dir.join(MANIFEST)).map_err(|e| format!("Failed to save the manifest: {}", e))
     }
+}
+
+/// Keep what's this machine's out of git, in `.docent/.gitignore`: the
+/// manifest, which holds its project id, and the conversations, which hold
+/// whatever was pasted or run in them. Lines already there stay; one an
+/// earlier version didn't write is added.
+fn ignore_local(dir: &Path) {
+    let ignore = dir.join(".gitignore");
+    let mut text = fs::read_to_string(&ignore).unwrap_or_default();
+    let missing: Vec<String> = [MANIFEST.to_string(), format!("{}/", CONVERSATIONS)]
+        .into_iter()
+        .filter(|entry| !text.lines().any(|line| line.trim() == entry || line.trim() == entry.trim_end_matches('/')))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    for entry in missing {
+        text.push_str(&entry);
+        text.push('\n');
+    }
+    let _ = fs::write(&ignore, text);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -470,6 +493,12 @@ pub fn folder(project: &str) -> Option<PathBuf> {
     linked(&root).is_some_and(|l| l.project == project).then_some(root)
 }
 
+/// Where `project`'s conversations are kept: `.docent/conversations/` in
+/// its folder, when it has one on this machine.
+pub fn conversation_dir(project: &str) -> Option<PathBuf> {
+    folder(project).map(|root| root.join(DIR).join(CONVERSATIONS))
+}
+
 /// The folder a turn of `project` works in, from `here`: the project's own,
 /// else the one `here` is part of unless that's linked to another project.
 pub fn workspace(project: &str, here: &Path) -> Option<PathBuf> {
@@ -732,6 +761,19 @@ mod tests {
         assert!(!saved.contains("documents"), "{}", saved);
         assert_eq!(stored_name(&json!({"path": "/inbox/documents/README.md"})).as_deref(), Some("README.md"));
         assert_eq!(stored_name(&json!({"filename": "a.pdf"})).as_deref(), Some("a.pdf"));
-        assert_eq!(fs::read_to_string(dir.path().join(DIR).join(".gitignore")).unwrap(), "manifest.json\n");
+        assert_eq!(fs::read_to_string(dir.path().join(DIR).join(".gitignore")).unwrap(), "manifest.json\nconversations/\n");
+    }
+
+    #[test]
+    fn an_older_gitignore_gains_the_conversations_and_keeps_its_own_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let ignore = dir.path().join(DIR).join(".gitignore");
+        fs::create_dir_all(ignore.parent().unwrap()).unwrap();
+        fs::write(&ignore, "manifest.json\nnotes.txt").unwrap();
+        Manifest::default().save(dir.path()).unwrap();
+        assert_eq!(fs::read_to_string(&ignore).unwrap(), "manifest.json\nnotes.txt\nconversations/\n");
+        // Written once: saved again, nothing is added.
+        Manifest::default().save(dir.path()).unwrap();
+        assert_eq!(fs::read_to_string(&ignore).unwrap(), "manifest.json\nnotes.txt\nconversations/\n");
     }
 }
