@@ -244,15 +244,15 @@ pub fn bash_tool() -> serde_json::Value {
 /// project folder with no approval, as it only reads: with no `paths`, an
 /// overview of the codebase (its files and their sizes, manifests and
 /// README); with `paths`, those files' contents by line, or a folder's
-/// files. The model calls it first to understand the code, then decides
-/// what to read next and what to do, rather than docent guessing which
-/// files the request needs and the agent indexing the whole folder.
+/// files. A tool like the others, the model calls it when it wants to,
+/// rather than docent guessing which files the request needs and the agent
+/// indexing the whole folder.
 pub fn explore_tool() -> serde_json::Value {
     serde_json::json!({
         "type": "function",
         "function": {
             "name": crate::files::EXPLORE_TOOL,
-            "description": "Read the project to understand it before you answer or change anything. With no `paths`, returns an overview of the codebase: what kind of project it is, its files with their sizes, and its manifests and README. With `paths`, returns those files' contents with line numbers (a folder lists its files). Call it with no arguments first, then with the files the request concerns, as many times as you need.",
+            "description": "Read the project's files. With no `paths`, returns an overview of the codebase: what kind of project it is, its files with their sizes, and its manifests and README. With `paths`, returns those files' contents with line numbers (a folder lists its files).",
             "parameters": {
                 "type": "object",
                 "properties": {

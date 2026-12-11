@@ -72,6 +72,22 @@ const MARKERS: [(&str, &str); 14] = [
 const SKIPPED: [&str; 10] =
     ["target", "node_modules", "dist", "build", ".venv", "venv", "__pycache__", "vendor", ".out", ".docent"];
 
+/// Extensions of build output and debug symbols: compiled code, libraries
+/// and the like, which `explore` neither lists nor reads. Documents, such as
+/// a PDF, aren't among them: the agent reads those with its own tool.
+const BINARIES: [&str; 22] = [
+    "pdb", "ilk", "idb", "exp", "pch", "gch", "obj", "o", "a", "lib", "so", "dylib", "dll", "exe", "rlib",
+    "rmeta", "class", "jar", "pyc", "pyo", "wasm", "dSYM",
+];
+
+/// Whether `path` is build output or debug symbols, by its extension.
+fn is_binary(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| BINARIES.iter().any(|b| b.eq_ignore_ascii_case(ext)))
+}
+
 /// Most of the project's files listed for the agent.
 const LISTED: usize = 200;
 /// Characters of file contents sent with a prompt when nothing better is
@@ -178,18 +194,17 @@ const OVERVIEW_DOC: usize = 6_000;
 const READMES: [&str; 4] = ["README.md", "README", "readme.md", "README.txt"];
 
 /// What the agent is told of a code project with a prompt: the kind of
-/// project, where it is and its git state, and that it reads the code
-/// itself with `explore` before it decides what to do. Nothing of the
+/// project, where it is and its git state, and that `explore` reads the
+/// code, a tool like its others, used as the request needs. Nothing of the
 /// files' contents: the agent asks for what the request needs, rather than
 /// docent guessing it from the prompt's words.
 pub fn project_brief(root: &Path, kind: &str) -> String {
     let mut text = format!(
         "I'm working in the {} project at {}. This is about that project, not a general question: answer from \
          its files. For what they and your own knowledge don't tell, or may have out of date, such as a \
-         library's current API or an error message, call the `web_search` tool, and `web_fetch` to read a page by its URL, not curl or wget. You haven't seen the \
-         code yet. Before you answer or change anything, call the `{tool}` tool with no arguments for an overview \
-         of the codebase (its files, manifests and README), then call `{tool}` with the `paths` the request \
-         concerns to read them, as many rounds as you need, and only then decide what to do. When I ask for code \
+         library's current API or an error message, call the `web_search` tool, and `web_fetch` to read a page by its URL, not curl or wget. To read its code, \
+         call the `{tool}` tool when you need it: with no arguments for an overview of the codebase (its files, \
+         manifests and README), or with the `paths` to read. When I ask for code \
          or a change, answer with the code itself, not a description of it: change the project's files where the \
          request fits them, keeping what they already do unless I ask otherwise. Read only the parts of a large \
          file you need, by its lines, and change it with edit blocks quoting the lines you read.\n",
@@ -205,21 +220,32 @@ pub fn project_brief(root: &Path, kind: &str) -> String {
     text
 }
 
-/// The project's files under `root`, relative and with `/` separators:
-/// hidden folders, `.gitignore`d files, build output and dependencies left
-/// out; the manifests first, then by path.
-fn project_files(root: &Path) -> Vec<String> {
-    let mut paths: Vec<String> = ignore::WalkBuilder::new(root)
+/// Files one walk of a folder collects, at most: a folder with more isn't
+/// read through to the end to be listed.
+const WALKED: usize = 5_000;
+
+/// The files under `dir` of `root` (`""` for all of it), relative to `root`
+/// and with `/` separators: hidden folders, `.gitignore`d files, build
+/// output, debug symbols and dependencies left out; the manifests first,
+/// then by path. At most `WALKED` of them, with whether there were more. In the home
+/// folder, or one holding it, only the top level of `dir`: it holds
+/// everything its owner has, not one project's files.
+fn project_files(root: &Path, dir: &str) -> (Vec<String>, bool) {
+    let depth = crate::docent::refusal(root).map(|_| 1);
+    let mut walk = ignore::WalkBuilder::new(root.join(dir))
         .require_git(false)
+        .max_depth(depth)
         .filter_entry(|e| e.depth() == 0 || !SKIPPED.contains(&e.file_name().to_string_lossy().as_ref()))
         .build()
         .flatten()
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
         .filter_map(|e| e.path().strip_prefix(root).ok().map(|p| p.to_string_lossy().replace('\\', "/")))
-        .collect();
+        .filter(|p| !is_binary(p));
+    let mut paths: Vec<String> = walk.by_ref().take(WALKED).collect();
+    let more = walk.next().is_some();
     let is_manifest = |p: &str| MARKERS.iter().any(|(m, _)| *m == p);
     paths.sort_by_key(|p| (!is_manifest(p), p.clone()));
-    paths
+    (paths, more)
 }
 
 /// `explore` with no paths: an overview of the folder at `root`, for the
@@ -227,11 +253,17 @@ fn project_files(root: &Path) -> Vec<String> {
 /// files with their sizes (lines for text, bytes otherwise), and the
 /// contents of its manifests and README, each cut at `OVERVIEW_DOC`.
 pub fn explore_overview(root: &Path) -> String {
-    let paths = project_files(root);
+    let (paths, more) = project_files(root, "");
+    let count = if more { format!("over {}", paths.len()) } else { paths.len().to_string() };
     let mut text = match project_kind(root) {
-        Some(kind) => format!("A {} project at {}, {} files.\n", kind, root.display(), paths.len()),
+        Some(kind) => format!("A {} project at {}, {} files.\n", kind, root.display(), count),
         None if paths.is_empty() => format!("{} is empty.\n", root.display()),
-        None => format!("A folder at {}, {} files, with no build manifest.\n", root.display(), paths.len()),
+        None if crate::docent::refusal(root).is_some() => format!(
+            "{} is the home folder, no project: only the {} files at its top are listed, not what's in its folders.\n",
+            root.display(),
+            count
+        ),
+        None => format!("A folder at {}, {} files, with no build manifest.\n", root.display(), count),
     };
     if paths.is_empty() {
         return text;
@@ -245,8 +277,10 @@ pub fn explore_overview(root: &Path) -> String {
         };
         text.push_str(&format!("- {} ({})\n", path, size));
     }
-    if paths.len() > LISTED {
-        text.push_str(&format!("- …and {} more; `ls` or `find` with the shell tool lists them\n", paths.len() - LISTED));
+    if more || paths.len() > LISTED {
+        let rest = paths.len().saturating_sub(LISTED);
+        let rest = if more { format!("over {}", rest) } else { rest.to_string() };
+        text.push_str(&format!("- …and {} more; `ls` or `find` with the shell tool lists them\n", rest));
     }
     let docs = MARKERS.iter().map(|(m, _)| *m).chain(READMES).filter(|p| root.join(p).is_file());
     let mut seen = Vec::new();
@@ -323,6 +357,10 @@ pub fn explore_files(root: &Path, paths: &[String], budget: usize) -> Explored {
             text.push_str(&format!("\n`{}`: not read; give a path relative to the project folder, inside it\n", asked));
             continue;
         }
+        if is_binary(path) {
+            text.push_str(&format!("\n`{}`: build output or debug symbols, not read\n", asked));
+            continue;
+        }
         let full = root.join(path);
         // A link inside the folder to a file outside it isn't read either.
         let real_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
@@ -331,9 +369,9 @@ pub fn explore_files(root: &Path, paths: &[String], budget: usize) -> Explored {
             continue;
         }
         if full.is_dir() {
-            let prefix = format!("{}/", path);
-            let inside: Vec<String> = project_files(root).into_iter().filter(|p| p.starts_with(&prefix)).collect();
-            text.push_str(&format!("\n`{}/` holds {} files:\n", path, inside.len()));
+            let (inside, more) = project_files(root, path);
+            let count = if more { format!("over {}", inside.len()) } else { inside.len().to_string() };
+            text.push_str(&format!("\n`{}/` holds {} files:\n", path, count));
             for p in inside.iter().take(LISTED) {
                 text.push_str(&format!("- {}\n", p));
             }
@@ -2531,7 +2569,8 @@ mod tests {
         let text = project_brief(dir.path(), "Rust");
         assert!(text.starts_with("I'm working in the Rust project at"), "{}", text);
         assert!(text.contains("not a general question"), "{}", text);
-        assert!(text.contains("call the `explore` tool"), "{}", text);
+        assert!(text.contains("call the `explore` tool when you need it"), "{}", text);
+        assert!(!text.contains("Before you answer"), "{}", text);
         // None of the files' contents: the agent asks for them.
         assert!(!text.contains("fn main()") && !text.contains("[package]"), "{}", text);
     }
@@ -2545,6 +2584,8 @@ mod tests {
         fs::create_dir_all(dir.path().join("src")).unwrap();
         fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
         fs::write(dir.path().join("logo.png"), [0u8, 1, 2, 3]).unwrap();
+        fs::write(dir.path().join("app.pdb"), [0u8, 1]).unwrap();
+        fs::write(dir.path().join("spec.pdf"), [0u8, 1]).unwrap();
         fs::create_dir_all(dir.path().join("target/debug")).unwrap();
         fs::write(dir.path().join("target/debug/x.rs"), "built").unwrap();
         fs::create_dir_all(dir.path().join(".hidden")).unwrap();
@@ -2554,6 +2595,10 @@ mod tests {
         assert!(text.contains("- Cargo.toml (2 lines)\n"), "{}", text);
         assert!(text.contains("- src/main.rs (1 lines)\n"), "{}", text);
         assert!(text.contains("- logo.png (4 bytes)\n"), "{}", text);
+        // Debug symbols aren't listed; a document is, for the agent's own tool to read.
+        assert!(!text.contains("app.pdb") && text.contains("- spec.pdf (2 bytes)\n"), "{}", text);
+        let read = explore_files(dir.path(), &["app.pdb".to_string()], DEFAULT_BUDGET);
+        assert!(read.text.contains("`app.pdb`: build output or debug symbols, not read"), "{}", read.text);
         assert!(text.contains("`Cargo.toml`\n```\n[package]\nname = \"t\"\n```"), "{}", text);
         assert!(text.contains("`README.md`\n```\n# Tool\nDoes things.\n```"), "{}", text);
         // Source isn't shown, only listed; build output and hidden folders aren't.
@@ -2562,6 +2607,23 @@ mod tests {
 
         let empty = tempfile::tempdir().unwrap();
         assert!(explore_overview(empty.path()).ends_with("is empty.\n"));
+    }
+
+    #[test]
+    fn the_home_folder_and_above_are_listed_only_at_their_top() {
+        // `/` holds the home folder, as home does itself: its folders aren't walked.
+        let (paths, _) = project_files(Path::new("/"), "");
+        assert!(paths.iter().all(|p| !p.contains('/')), "{:?}", paths);
+        if let Some(home) = std::env::var_os("HOME") {
+            let (paths, more) = project_files(Path::new(&home), "");
+            assert!(!more && paths.iter().all(|p| !p.contains('/')), "{:?}", paths);
+        }
+        // A project folder is walked all the way down.
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("a/b")).unwrap();
+        fs::write(dir.path().join("a/b/c.txt"), "x").unwrap();
+        assert_eq!(project_files(dir.path(), "").0, vec!["a/b/c.txt".to_string()]);
+        assert_eq!(project_files(dir.path(), "a").0, vec!["a/b/c.txt".to_string()]);
     }
 
     #[test]
