@@ -69,8 +69,9 @@ fn known_source<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Opt
 pub enum ChatEvent {
     /// Answer text, as it arrives.
     Content(String),
-    /// A `chat.status` progress line, e.g. `[tools] searching documents`.
-    Status { step: String, message: String },
+    /// A `chat.status` progress line, e.g. `[tools] searching documents`,
+    /// `done` once the server says its step is `completed`.
+    Status { step: String, message: String, done: bool },
     /// Sources the answer used, sent once after the last token.
     Citations(Vec<Citation>),
     /// The connection dropped before any content; the turn is sent again.
@@ -486,7 +487,8 @@ async fn stream_turn_once(
                     if event["status"] == "error" {
                         reported = Some(message.trim().to_string());
                     }
-                    on(ChatEvent::Status { step: step.to_string(), message: message.trim().to_string() });
+                    let done = event["status"] == "completed";
+                    on(ChatEvent::Status { step: step.to_string(), message: message.trim().to_string(), done });
                 }
                 _ => {}
             },
