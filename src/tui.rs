@@ -101,6 +101,7 @@ pub fn run(client: &Client, prompt: Option<String>, project: Option<String>, ses
         if enhanced {
             let _ = crossterm::execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
         }
+        crate::telemetry::session_end("panic");
         crate::telemetry::shutdown();
         hook(info);
     }));
@@ -124,6 +125,7 @@ pub fn run(client: &Client, prompt: Option<String>, project: Option<String>, ses
     runtime.shutdown_background();
     // Herdr first: telemetry may wait on a slow collector.
     crate::herdr::release();
+    crate::telemetry::session_end("quit");
     crate::telemetry::shutdown();
     // An agent this session started goes with it, unless another session
     // still uses it.
@@ -1948,6 +1950,9 @@ struct App {
     outcome: Outcome,
     /// The last `agent_state` sent, and when.
     reported: Option<(Activity, Instant)>,
+    /// A session has begun: until then `agent_state` would go out with no
+    /// `session.id`, and a monitor would file it under a session of none.
+    begun: bool,
     /// Libraries the pre-run skill found no installed package of, said
     /// once a session.
     not_installed: Vec<prerun::Dep>,
@@ -2061,6 +2066,7 @@ impl App {
             step: None,
             outcome: Outcome::Ready,
             reported: None,
+            begun: false,
             not_installed: Vec::new(),
             reference: None,
             failures: Vec::new(),
@@ -2187,6 +2193,9 @@ impl App {
     /// Send the `agent_state` event when what docent is doing changed, and
     /// again every `STATE_REPEAT` while it hasn't.
     fn report_activity(&mut self) {
+        if !self.begun {
+            return;
+        }
         let now = self.activity();
         if self.reported.as_ref().is_some_and(|(last, at)| *last == now && at.elapsed() < STATE_REPEAT) {
             return;
@@ -3768,9 +3777,14 @@ impl App {
 
     /// `self.session` is under way in the current project. A session counts
     /// only once it has one, as setup may still replace the startup id.
-    fn session_began(&self) {
+    fn session_began(&mut self) {
         crate::telemetry::session_started(&self.session);
         crate::herdr::session(&self.session);
+        // The new session's first event says what docent is doing, and
+        // how the last session's prompt ended isn't part of it.
+        self.reported = None;
+        self.outcome = Outcome::Ready;
+        self.begun = true;
     }
 
     /// Chat in `chosen`, the project found for the folder the chat opened
@@ -8321,8 +8335,21 @@ mod tests {
     }
 
     #[test]
+    fn a_new_session_starts_ready_whatever_the_last_one_ended_on() {
+        let mut app = app();
+        app.outcome = Outcome::Failed;
+        assert_eq!(app.activity(), Activity::new("error", "turn_failed"));
+        app.session_began();
+        assert_eq!(app.activity(), Activity::new("idle", "ready"));
+    }
+
+    #[test]
     fn the_activity_is_reported_on_change_and_not_again_until_the_repeat() {
         let mut app = app();
+        // nothing before the session begins, as it'd have no session.id
+        app.report_activity();
+        assert!(app.reported.is_none());
+        app.session_began();
         app.report_activity();
         let first = app.reported.clone().unwrap();
         app.report_activity();

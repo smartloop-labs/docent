@@ -242,7 +242,8 @@ pub fn agent_state(state: &'static str, reason: &str, tool: Option<&str>) {
 }
 
 /// Docent is exiting: a `session_end` event, sent before `shutdown`, with
-/// why (`quit` or `panic`).
+/// why (`quit` or `panic`). A session that another replaces in the same
+/// process ends too, as `switch`.
 pub fn session_end(reason: &'static str) {
     if let Some(telemetry) = TELEMETRY.get() {
         telemetry.session_end(reason);
@@ -478,6 +479,11 @@ impl Telemetry {
     }
 
     pub fn session_started(&self, id: &str) {
+        // The session before it, in the same process, is over.
+        let before = self.session.lock().map(|s| s.clone()).unwrap_or_default();
+        if !before.is_empty() && before != id {
+            self.session_end("switch");
+        }
         if let Ok(mut session) = self.session.lock() {
             *session = id.to_string();
         }
@@ -744,6 +750,21 @@ pub(crate) mod tests {
         assert!(!events[1].1.contains_key("tool_name"));
         assert_eq!(events[2].0, "docent.session_end");
         assert_eq!(events[2].1["reason"], "quit");
+    }
+
+    #[test]
+    fn a_new_session_ends_the_one_before() {
+        let collector = Collector::start();
+        let telemetry = collector.telemetry(collector.config());
+        telemetry.session_started("cli-6");
+        telemetry.session_started("cli-6");
+        telemetry.session_started("cli-7");
+        telemetry.shutdown(Duration::from_secs(5));
+
+        let events = collector.events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].0, "docent.session_end");
+        assert_eq!((&events[0].1["session.id"], &events[0].1["reason"]), (&"cli-6".into(), &"switch".into()));
     }
 
     #[test]
