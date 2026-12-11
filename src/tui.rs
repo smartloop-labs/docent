@@ -2165,7 +2165,7 @@ impl App {
         let files_dir = if making { chat::making_dir(&project) } else { None };
         // Asked to make something, the reply comes as files to write; in a
         // code project, as code that fits the files already there, which
-        // the agent reads first with `explore`.
+        // the agent reads with `explore` as it needs.
         // The machine, the folder and how to give files go as the system
         // message, the request alone as the user's: the agent repeats the
         // user's message in its prompt and reads what's around it as data,
