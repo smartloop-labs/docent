@@ -346,6 +346,19 @@ body:
 | `api_error` | `model`, `error`, `status_code`, `attempt`, `duration_ms`; the token counts above when the failed turn used any |
 | `tool_decision` | `tool_name`, `decision` (`accept`, `reject`), `source` (`config`, `user_temporary`, `user_permanent`, `user_reject`) |
 | `tool_result` | `tool_name`, `success`, `duration_ms`, `error` |
+| `agent_state` | `state` (`working`, `blocked`, `idle`, `error`), `reason`, `tool_name` when a tool is involved |
+| `session_end` | `reason` (`quit`, `panic`, `switch`) |
+
+`agent_state` says what docent is doing. It is sent whenever the state or its
+`reason` changes, and again every 15 seconds while they stay the same. A
+monitor that hears nothing for longer can treat the session as gone.
+
+| State | Reasons |
+| --- | --- |
+| `blocked` | `approval` (a command waits on your OK), `password` |
+| `working` | `thinking`, `streaming`, `server:<step>` (the agent's `chat.status` step while it's under way, e.g. `server:index`), `tool:bash`, `command` (a `!` command), `check`, `lookup`, `busy` |
+| `idle` | `ready`, `turn_done`, `interrupted` |
+| `error` | `turn_failed`, until the next prompt |
 
 In a [Herdr](https://herdr.dev) pane, docent also tells Herdr what it's doing
 (working, waiting on your OK or a password, or idle) and which session to
