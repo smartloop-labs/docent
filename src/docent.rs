@@ -468,9 +468,28 @@ fn stamp(secs: u64) -> String {
     format!("{:04}{:02}{:02}-{:02}{:02}{:02}", y, m, d, rest / 3600, rest % 3600 / 60, rest % 60)
 }
 
-/// Give `root` a data folder under `~/.docent/` if it has none,
-/// `<folder>-<time>`, and move into it what an earlier version kept in
-/// `root`'s `.docent/`. Whether the manifest changed.
+/// The file in a data folder naming the project folder it belongs to.
+const SOURCE: &str = "folder";
+
+/// The data folder already made for `real` under `home`, the latest when
+/// there are more: a `.docent/` deleted and made again finds its
+/// conversations where they were.
+fn earlier(home: &Path, prefix: &str, real: &Path) -> Option<String> {
+    let mut found: Vec<String> = fs::read_dir(home)
+        .ok()?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(prefix))
+        .filter(|name| fs::read_to_string(home.join(name).join(SOURCE)).is_ok_and(|text| Path::new(text.trim()) == real))
+        .collect();
+    found.sort();
+    found.pop()
+}
+
+/// Give `root` a data folder under `~/.docent/` if it has none: the one
+/// made for it before, else a new `<folder>-<time>`. What an earlier
+/// version kept in `root`'s `.docent/` is moved into it. Whether the
+/// manifest changed.
 fn allocate(root: &Path, manifest: &mut Manifest) -> Result<bool, String> {
     if manifest.data.is_some() {
         return Ok(false);
@@ -478,15 +497,20 @@ fn allocate(root: &Path, manifest: &mut Manifest) -> Result<bool, String> {
     let real = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let folder = real.file_name().map_or_else(|| "project".to_string(), |n| n.to_string_lossy().into_owned());
     let folder: String = folder.chars().map(|c| if c.is_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
-    let (home, at) = (data_home(), stamp(now()));
-    let mut name = format!("{}-{}", folder, at);
-    let mut n = 1;
-    while home.join(&name).exists() {
-        n += 1;
-        name = format!("{}-{}-{}", folder, at, n);
-    }
+    let home = data_home();
+    let name = earlier(&home, &format!("{}-", folder), &real).unwrap_or_else(|| {
+        let at = stamp(now());
+        let mut name = format!("{}-{}", folder, at);
+        let mut n = 1;
+        while home.join(&name).exists() {
+            n += 1;
+            name = format!("{}-{}-{}", folder, at, n);
+        }
+        name
+    });
     let dir = home.join(&name);
     fs::create_dir_all(&dir).map_err(|e| format!("Failed to create {}: {}", dir.display(), e))?;
+    fs::write(dir.join(SOURCE), format!("{}\n", real.display())).map_err(|e| format!("Failed to write {}: {}", dir.join(SOURCE).display(), e))?;
     for old in MOVED {
         let from = root.join(DIR).join(old);
         if from.exists() {
@@ -769,6 +793,14 @@ mod tests {
         assert!(!root.join(DIR).join(CONVERSATIONS).exists() && !root.join(DIR).join("memory.md").exists());
         assert!(root.join(DIR).join("skills/x.md").exists());
         assert_eq!(conversation_dir("p-data"), Some(dir.join(CONVERSATIONS)));
+        // `.docent/` deleted and made again: the same data folder, not a new one.
+        fs::remove_dir_all(root.join(DIR)).unwrap();
+        link(&root, "p-data").unwrap();
+        assert_eq!(data(&root), Some(dir.clone()));
+        // Another folder of the same name gets one of its own.
+        let other = parent.path().join("elsewhere/my app");
+        fs::create_dir_all(&other).unwrap();
+        assert_ne!(data_dir(&other).unwrap(), dir);
         let _ = fs::remove_dir_all(data_home());
         let _ = fs::remove_file(Folders::path());
     }
