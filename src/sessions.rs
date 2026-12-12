@@ -238,9 +238,10 @@ mod tests {
         // Kept by the agent before, in its home: still read.
         write_history("cli-p", &[("user", "in the home"), ("assistant", "Old.")]);
         assert_eq!(history("cli-p").unwrap().prompts(), ["in the home"]);
-        // Kept in the project's `.docent/conversations/`: read from there.
+        // Kept in the project's data folder under `~/.docent/`: read from there.
         let dir = crate::docent::conversation_dir("p-conv").unwrap();
-        assert_eq!(dir, root.join(".docent/conversations"));
+        assert_eq!(dir, crate::docent::data(&root).unwrap().join("conversations"));
+        assert!(!dir.starts_with(&root));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("cli-p.jsonl"), "{\"role\":\"user\",\"content\":\"in the project\"}\n").unwrap();
         assert_eq!(history("cli-p").unwrap().prompts(), ["in the project"]);

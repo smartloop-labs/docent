@@ -646,20 +646,19 @@ pub fn is_empty_folder(root: &Path) -> bool {
     })
 }
 
-/// Whether `root` holds files yet is no project by any sign: not a
-/// repository, no manifest, no scripts at its top. A folder of folders, as
-/// `~/source` or `~/Documents`, which isn't made a project without asking.
-pub fn is_loose_folder(root: &Path) -> bool {
-    !is_empty_folder(root) && !root.join(".git").exists() && project_kind(root).is_none() && script_kind(root).is_none()
-}
-
 /// Where a project keeps the notes the user asked docent to remember, one
-/// `- ` line each: told to the agent in every coding turn in the folder.
-pub const MEMORY: &str = ".docent/memory.md";
+/// `- ` line each, in its data folder under `~/.docent/`: told to the agent
+/// in every coding turn in the folder.
+const MEMORY: &str = "memory.md";
+
+/// Where `root`'s memory is kept, when it has a data folder.
+pub fn memory_path(root: &Path) -> Option<PathBuf> {
+    crate::docent::data(root).map(|dir| dir.join(MEMORY))
+}
 
 /// The notes kept in `root`'s memory.
 pub fn memory(root: &Path) -> Vec<String> {
-    fs::read_to_string(root.join(MEMORY)).map_or_else(|_| Vec::new(), |text| notes(&text))
+    memory_path(root).and_then(|path| fs::read_to_string(path).ok()).map_or_else(Vec::new, |text| notes(&text))
 }
 
 /// The notes in `text`, one a line, without their `- ` or `* `.
@@ -717,7 +716,7 @@ pub fn remember(root: &Path, notes: &[String]) -> std::io::Result<Vec<String>> {
         }
     }
     if !added.is_empty() {
-        let path = root.join(MEMORY);
+        let path = crate::docent::data_dir(root).map_err(std::io::Error::other)?.join(MEMORY);
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
@@ -2540,25 +2539,6 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_of_files_with_no_sign_of_a_project_is_loose() {
-        let dir = tempfile::tempdir().unwrap();
-        // Empty, it's a project about to start.
-        assert!(!is_loose_folder(dir.path()));
-        fs::create_dir_all(dir.path().join("qtop/src")).unwrap();
-        fs::write(dir.path().join("notes.md"), "hi").unwrap();
-        assert!(is_loose_folder(dir.path()));
-        // A repository, a manifest or a script each makes it a project.
-        fs::create_dir(dir.path().join(".git")).unwrap();
-        assert!(!is_loose_folder(dir.path()));
-        fs::remove_dir(dir.path().join(".git")).unwrap();
-        fs::write(dir.path().join("Cargo.toml"), "[package]\n").unwrap();
-        assert!(!is_loose_folder(dir.path()));
-        fs::remove_file(dir.path().join("Cargo.toml")).unwrap();
-        fs::write(dir.path().join("run.sh"), "echo hi\n").unwrap();
-        assert!(!is_loose_folder(dir.path()));
-    }
-
-    #[test]
     fn a_code_project_is_briefed_and_left_for_the_agent_to_read() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(project_kind(dir.path()), None);
@@ -3317,7 +3297,7 @@ mod tests {
         let again = ["use PNPM, not npm".to_string(), "Run clippy".to_string()];
         assert_eq!(remember(dir.path(), &again).unwrap(), ["Run clippy"]);
         assert_eq!(
-            fs::read_to_string(dir.path().join(MEMORY)).unwrap(),
+            fs::read_to_string(memory_path(dir.path()).unwrap()).unwrap(),
             "- Use pnpm, not npm\n- Tabs, not spaces\n- Run clippy\n"
         );
         assert!(memory_note(dir.path()).ends_with("- Use pnpm, not npm\n- Tabs, not spaces\n- Run clippy\n\n"));

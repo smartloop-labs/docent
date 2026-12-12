@@ -57,7 +57,8 @@ const SECTION: usize = 2_000;
 /// few, which share a word or two with any prompt, is no fit for that.
 const FITTING: usize = 30;
 /// Where the references are kept, under the project's root.
-const CACHE: &str = ".docent/cache";
+/// Under the project's data folder in `~/.docent/`.
+const CACHE: &str = "cache";
 
 /// The libraries `root` depends on, a project of `kind`, by its manifest.
 pub fn dependencies(root: &Path, kind: &str) -> Vec<Dep> {
@@ -339,14 +340,14 @@ fn uses(text: &str, name: &str) -> bool {
 
 /// Whether `dep`'s API is kept in `root`, read from its package before.
 pub fn kept(root: &Path, dep: &Dep) -> bool {
-    cached_at(root, dep).is_file()
+    crate::docent::data(root).is_some_and(|data| cached_at(&data, dep).is_file())
 }
 
-/// Where `dep`'s API is kept in `root`.
-fn cached_at(root: &Path, dep: &Dep) -> PathBuf {
+/// Where `dep`'s API is kept in `data`, the project's data folder.
+fn cached_at(data: &Path, dep: &Dep) -> PathBuf {
     let version = dep.version.as_deref().unwrap_or("latest");
     let file = format!("{}@{}.md", dep.name, version).replace(['/', '\\', ':'], "_");
-    root.join(CACHE).join("api").join(file)
+    data.join(CACHE).join("api").join(file)
 }
 
 /// The line a kept section starts with, its title after it: a comment, as
@@ -357,7 +358,8 @@ const MARK: &str = "<!-- section: ";
 /// API doesn't change, so it's kept for good.
 fn cached(root: &Path, dep: &Dep) -> Option<Vec<Section>> {
     let mut sections: Vec<Section> = Vec::new();
-    for line in fs::read_to_string(cached_at(root, dep)).ok()?.lines() {
+    let data = crate::docent::data(root)?;
+    for line in fs::read_to_string(cached_at(&data, dep)).ok()?.lines() {
         if let Some(title) = line.strip_prefix(MARK).and_then(|l| l.strip_suffix(" -->")) {
             sections.push(Section { title: title.to_string(), text: String::new() });
         } else if let Some(section) = sections.last_mut() {
@@ -369,17 +371,13 @@ fn cached(root: &Path, dep: &Dep) -> Option<Vec<Section>> {
     (!sections.is_empty()).then_some(sections)
 }
 
-/// Keep `dep`'s API `sections` in `root`, as markdown to read, the cache
-/// made with a `.gitignore` of its own if need be, so it's never committed.
+/// Keep `dep`'s API `sections` for `root`, as markdown to read, in its data
+/// folder under `~/.docent/`, out of the project and so never committed.
 fn keep(root: &Path, dep: &Dep, sections: &[Section]) -> std::io::Result<()> {
-    let cache = root.join(CACHE);
-    let path = cached_at(root, dep);
+    let data = crate::docent::data_dir(root).map_err(std::io::Error::other)?;
+    let path = cached_at(&data, dep);
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
-    }
-    let ignore = cache.join(".gitignore");
-    if !ignore.exists() {
-        fs::write(ignore, "*\n")?;
     }
     let text: String = sections.iter().map(|s| format!("{MARK}{} -->\n{}\n\n", s.title, s.text)).collect();
     fs::write(path, text)
@@ -686,9 +684,10 @@ mod tests {
         assert_eq!(cached(dir.path(), &serde), None);
         let sections = [section("serde", "Serialization.\n\n## Derive\n\nUse it."), section("Serialize", "`pub trait Serialize`")];
         keep(dir.path(), &serde, &sections).unwrap();
-        assert_eq!(fs::read_to_string(dir.path().join(".docent/cache/.gitignore")).unwrap(), "*\n");
+        let data = crate::docent::data(dir.path()).unwrap();
+        assert!(!dir.path().join(".docent/cache").exists());
         // Kept as markdown, read back the same, its headings and all.
-        assert!(fs::read_to_string(dir.path().join(".docent/cache/api/serde@1.0.219.md")).unwrap().starts_with("<!-- section: serde -->\nSerialization."));
+        assert!(fs::read_to_string(data.join("cache/api/serde@1.0.219.md")).unwrap().starts_with("<!-- section: serde -->\nSerialization."));
         assert_eq!(cached(dir.path(), &serde).unwrap(), sections);
         // Kept, it's used without reading the package again.
         let found = look_up(dir.path(), "Rust", &[serde.clone(), dep("tokio", None)], "derive Serialize", false);
@@ -699,8 +698,8 @@ mod tests {
         assert!(told.contains("## serde 1.0.219\n\n### serde"));
         assert_eq!(reference(&[]), None);
         assert_eq!(
-            cached_at(dir.path(), &dep("@types/node", None)),
-            dir.path().join(".docent/cache/api/@types_node@latest.md")
+            cached_at(&data, &dep("@types/node", None)),
+            data.join("cache/api/@types_node@latest.md")
         );
     }
 
