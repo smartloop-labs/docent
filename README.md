@@ -181,9 +181,14 @@ the code itself with its `explore` tool, as far as a request needs.
   `.docent/manifest.json`. Opening `docent` in a linked folder, or one under
   it, opens the chat in its project. `--project` opens another project
   instead, and links nothing.
-- The folder is the nearest one up from where `docent` was opened that holds a
-  `.docent/`, as git finds its repository. With none, it's the folder `docent`
-  was opened in. Your home folder (or one holding it) is never linked.
+- The folder is always the one `docent` was opened in: opened in
+  `~/source/app`, it's `~/source/app/.docent/`, never `~/source/.docent/`.
+  Your home folder (or one holding it) is never linked.
+- The folder's `.docent/` keeps only `manifest.json`, the link to the project
+  and to its data folder, `~/.docent/<folder>-<time>/` (as
+  `~/.docent/app-20261212-101500/`). That holds the conversations, the API
+  cache and the memory. What an earlier version kept in `.docent/` is moved
+  there the first time.
 - **Skills** are `.docent/skills/<name>.md` or `.docent/skills/<name>/SKILL.md`,
   with optional `name:` and `description:` frontmatter. They go to the project
   when the chat opens it and as soon as a reply writes one: new ones are
@@ -247,8 +252,8 @@ What happens on each prompt:
    from an older version. It's offline and costs nothing; a library that
    isn't installed yet goes without (building the project installs it), and
    the agent can look it up itself with `web_search`. Each is
-   kept in `.docent/cache/api/` as markdown you can read, which has a
-   `.gitignore` of its own, so it's read once a version. `Esc` stops it.
+   kept in the project's data folder, `~/.docent/<folder>-<time>/cache/api/`,
+   as markdown you can read, so it's read once a version. `Esc` stops it.
 3. **You see diffs as they stream in.** Each file shows as numbered hunks,
    additions in green and removals in red. Then it's written into the folder.
 4. **It checks the build and fixes it.** It runs a fast check for the kind of
@@ -262,9 +267,10 @@ What happens on each prompt:
    `npm test`, `pytest`, `mix test`, `swift test`, `mvn test` or
    `./gradlew test`. Failures go back to the agent, three rounds at most.
 6. **It remembers what you ask.** Say "remember we use pnpm" or "from now on,
-   tabs" and it's kept in `.docent/memory.md`, one line each, and told to the
-   agent in every later session in the folder. `/memory` lists it, and
-   `/memory clear` forgets it; the file is yours to edit or commit.
+   tabs" and it's kept in `memory.md` in the project's data folder under
+   `~/.docent/`, one line each, and told to the agent in every later session
+   in the folder. `/memory` lists it and where it is, and `/memory clear`
+   forgets it; the file is yours to edit.
 7. **Commands wait for your OK.** Commits, installs and test runs come back
    as shell commands. `Enter` runs them, `Tab` runs them and approves every
    later one too, and `Esc` skips them. Their output streams into the chat and

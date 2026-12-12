@@ -5,11 +5,11 @@
 //! every skill pushed to it: its hash, and the id it has there. Documents
 //! aren't pushed: the agent reads the code itself with `explore`.
 //!
-//! The project root is the nearest folder up from the working directory that
-//! holds a `.docent/` or is the top of a git repository, or the working
-//! directory when none does. The search stays on the working directory's
-//! filesystem and below `DOCENT_CEILING_DIRECTORIES`. Each machine
-//! also records the folder every project is linked to, in
+//! The project root is the working directory itself: a `.docent/` in a
+//! folder above it never takes it. The folder's `.docent/` holds only the
+//! manifest, which names the project and the folder under `~/.docent/`
+//! (`<folder>-<time>`) where the rest is kept: the conversations, the API
+//! cache and the memory. Each machine also records the folder every project is linked to, in
 //! `~/.smartloop/docent-folders.json`, so a project keeps its own folder
 //! whichever one the chat was opened in. A project has one folder: linking
 //! it to another leaves the old one.
@@ -36,8 +36,11 @@ pub const DIR: &str = ".docent";
 const MANIFEST: &str = "manifest.json";
 const SKILLS: &str = "skills";
 /// Where the agent keeps the project's conversations, one `<session>.jsonl`
-/// each, so whoever shares the folder can read them.
+/// each, in the project's data folder.
 const CONVERSATIONS: &str = "conversations";
+/// What earlier versions kept in the project's own `.docent/`, moved to its
+/// data folder the first time it's made.
+const MOVED: [&str; 3] = [CONVERSATIONS, "cache", "memory.md"];
 /// The folder each project is linked to on this machine, in the install dir.
 const FOLDERS: &str = "docent-folders.json";
 
@@ -68,6 +71,9 @@ struct Manifest {
     /// A mark made by hand in an earlier version; none reads it off the files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kind: Option<Kind>,
+    /// The project's data folder, by its name under `~/.docent/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    data: Option<String>,
     /// Keyed by path relative to `.docent/`.
     #[serde(default)]
     skills: BTreeMap<String, Entry>,
@@ -108,13 +114,12 @@ impl Manifest {
 }
 
 /// Keep what's this machine's out of git, in `.docent/.gitignore`: the
-/// manifest, which holds its project id, and the conversations, which hold
-/// whatever was pasted or run in them. Lines already there stay; one an
-/// earlier version didn't write is added.
+/// manifest, which holds its project id and data folder. Lines already
+/// there stay; one an earlier version didn't write is added.
 fn ignore_local(dir: &Path) {
     let ignore = dir.join(".gitignore");
     let mut text = fs::read_to_string(&ignore).unwrap_or_default();
-    let missing: Vec<String> = [MANIFEST.to_string(), format!("{}/", CONVERSATIONS)]
+    let missing: Vec<String> = [MANIFEST.to_string()]
         .into_iter()
         .filter(|entry| !text.lines().any(|line| line.trim() == entry || line.trim() == entry.trim_end_matches('/')))
         .collect();
@@ -428,51 +433,108 @@ pub fn refusal(root: &Path) -> Option<String> {
     holds_home.then(|| format!("{} holds your whole home folder; open docent in a project folder", root.display()))
 }
 
-/// Folders the search for a root never goes up into, as git's
-/// `GIT_CEILING_DIRECTORIES`: a list split as `PATH` is.
-pub const CEILINGS: &str = "DOCENT_CEILING_DIRECTORIES";
-
-/// The folder `start` is part of: the nearest one holding a `.docent/`, as
-/// git finds its repository, else `start` itself. A repository is a project
-/// of its own: the search ends at its top, so a `.docent/` in a folder
-/// above, one that holds many repositories, doesn't take it. The home folder
-/// and those above it are never taken, nor is a folder on another
-/// filesystem than `start`'s or one named in `DOCENT_CEILING_DIRECTORIES`.
+/// The folder `start` is part of: `start` itself, always. A `.docent/` in a
+/// folder above, as one holding many projects, never takes it: each folder
+/// docent is opened in gets its own `.docent/`.
 pub fn root(start: &Path) -> PathBuf {
-    let ceilings: Vec<PathBuf> = std::env::var_os(CEILINGS).map(|list| std::env::split_paths(&list).collect()).unwrap_or_default();
-    root_below(start, &ceilings)
+    start.to_path_buf()
 }
 
-/// `root`, with the search kept below each of `ceilings`. `start` itself is
-/// always looked at, as git looks at the working directory.
-fn root_below(start: &Path, ceilings: &[PathBuf]) -> PathBuf {
-    let real = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let ceilings: Vec<PathBuf> = ceilings.iter().filter(|c| !c.as_os_str().is_empty()).map(|c| real(c.as_path())).collect();
-    let device = device(start);
-    start
-        .ancestors()
-        .enumerate()
-        .take_while(|(above, dir)| {
-            refusal(dir).is_none() && (*above == 0 || (self::device(dir) == device && !ceilings.contains(&real(dir))))
-        })
-        .map(|(_, dir)| dir)
-        .find(|dir| dir.join(DIR).is_dir() || dir.join(".git").exists())
-        .map_or_else(|| start.to_path_buf(), Path::to_path_buf)
+/// Where every project's data folder is kept: `~/.docent/`.
+fn data_home() -> PathBuf {
+    // Each test runs on a thread of its own: keep theirs apart, and out of
+    // the real home.
+    if cfg!(test) {
+        let name = format!("docent-data-{}-{:?}", std::process::id(), std::thread::current().id());
+        return std::env::temp_dir().join(name.replace(['(', ')'], ""));
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).unwrap_or_default();
+    PathBuf::from(home).join(DIR)
 }
 
-/// The filesystem `path` is on, where that can be told: going up, a change
-/// is a mount point crossed.
-fn device(path: &Path) -> Option<u64> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        fs::metadata(path).ok().map(|m| m.dev())
+/// `20261212-101500`, in UTC.
+fn stamp(secs: u64) -> String {
+    let (days, rest) = ((secs / 86_400) as i64, secs % 86_400);
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{:04}{:02}{:02}-{:02}{:02}{:02}", y, m, d, rest / 3600, rest % 3600 / 60, rest % 60)
+}
+
+/// Give `root` a data folder under `~/.docent/` if it has none,
+/// `<folder>-<time>`, and move into it what an earlier version kept in
+/// `root`'s `.docent/`. Whether the manifest changed.
+fn allocate(root: &Path, manifest: &mut Manifest) -> Result<bool, String> {
+    if manifest.data.is_some() {
+        return Ok(false);
     }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        None
+    let real = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let folder = real.file_name().map_or_else(|| "project".to_string(), |n| n.to_string_lossy().into_owned());
+    let folder: String = folder.chars().map(|c| if c.is_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
+    let (home, at) = (data_home(), stamp(now()));
+    let mut name = format!("{}-{}", folder, at);
+    let mut n = 1;
+    while home.join(&name).exists() {
+        n += 1;
+        name = format!("{}-{}-{}", folder, at, n);
     }
+    let dir = home.join(&name);
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create {}: {}", dir.display(), e))?;
+    for old in MOVED {
+        let from = root.join(DIR).join(old);
+        if from.exists() {
+            move_path(&from, &dir.join(old)).map_err(|e| format!("Failed to move {} to {}: {}", from.display(), dir.display(), e))?;
+        }
+    }
+    manifest.data = Some(name);
+    Ok(true)
+}
+
+/// Move `from` to `to`: renamed, else, across filesystems, copied and removed.
+fn move_path(from: &Path, to: &Path) -> std::io::Result<()> {
+    if fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    copy_path(from, to)?;
+    if from.is_dir() { fs::remove_dir_all(from) } else { fs::remove_file(from) }
+}
+
+fn copy_path(from: &Path, to: &Path) -> std::io::Result<()> {
+    if !from.is_dir() {
+        return fs::copy(from, to).map(drop);
+    }
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        copy_path(&entry.path(), &to.join(entry.file_name()))?;
+    }
+    Ok(())
+}
+
+/// `root`'s data folder under `~/.docent/`, made (with `root`'s `.docent/`
+/// and its manifest) the first time it's asked for.
+pub fn data_dir(root: &Path) -> Result<PathBuf, String> {
+    let _held = lock();
+    let mut manifest = Manifest::load(root)?;
+    if allocate(root, &mut manifest)? {
+        manifest.save(root)?;
+    }
+    let dir = data_home().join(manifest.data.as_deref().unwrap_or_default());
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create {}: {}", dir.display(), e))?;
+    Ok(dir)
+}
+
+/// `root`'s data folder, only when `root` already has a manifest: reading
+/// never makes a `.docent/` in a folder that has none.
+pub fn data(root: &Path) -> Option<PathBuf> {
+    root.join(DIR).join(MANIFEST).is_file().then(|| data_dir(root).ok()).flatten()
 }
 
 /// The Smartloop project `root` is linked to.
@@ -493,10 +555,10 @@ pub fn folder(project: &str) -> Option<PathBuf> {
     linked(&root).is_some_and(|l| l.project == project).then_some(root)
 }
 
-/// Where `project`'s conversations are kept: `.docent/conversations/` in
-/// its folder, when it has one on this machine.
+/// Where `project`'s conversations are kept: `conversations/` in its data
+/// folder under `~/.docent/`, when it has a folder on this machine.
 pub fn conversation_dir(project: &str) -> Option<PathBuf> {
-    folder(project).map(|root| root.join(DIR).join(CONVERSATIONS))
+    folder(project).and_then(|root| data_dir(&root).ok()).map(|dir| dir.join(CONVERSATIONS))
 }
 
 /// The folder a turn of `project` works in, from `here`: the project's own,
@@ -561,6 +623,7 @@ pub fn link(root: &Path, project: &str) -> Result<(), String> {
         manifest.skills.clear();
         manifest.project = Some(project.to_string());
     }
+    allocate(root, &mut manifest)?;
     manifest.save(root)?;
     bind(root, project)
 }
@@ -661,50 +724,53 @@ mod tests {
     }
 
     #[test]
-    fn finds_the_root_above() {
+    fn the_root_is_always_the_leaf() {
         let dir = tempfile::tempdir().unwrap();
         let nested = dir.path().join("a/b");
         fs::create_dir_all(&nested).unwrap();
-        assert_eq!(root(&nested), nested);
         fs::create_dir(dir.path().join(DIR)).unwrap();
-        assert_eq!(root(&nested), dir.path());
+        fs::create_dir(dir.path().join(".git")).unwrap();
+        // A `.docent/` or repository above never takes it.
+        assert_eq!(root(&nested), nested);
         assert_eq!(root(dir.path()), dir.path());
-        fs::create_dir(nested.join(DIR)).unwrap();
-        assert_eq!(root(&nested), nested);
     }
 
     #[test]
-    fn the_search_stays_below_a_ceiling() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mid, nested) = (dir.path().join("a"), dir.path().join("a/b"));
-        fs::create_dir_all(&nested).unwrap();
-        fs::create_dir(dir.path().join(DIR)).unwrap();
-        assert_eq!(root_below(&nested, &[]), dir.path());
-        // The ceiling itself isn't gone up into, nor anything above it.
-        assert_eq!(root_below(&nested, &[dir.path().to_path_buf()]), nested);
-        assert_eq!(root_below(&nested, std::slice::from_ref(&mid)), nested);
-        // Started in the ceiling, it's still looked at.
-        assert_eq!(root_below(dir.path(), &[dir.path().to_path_buf()]), dir.path());
-        // One elsewhere, or an empty entry, changes nothing.
-        assert_eq!(root_below(&nested, &[nested.clone(), PathBuf::new()]), dir.path());
-        fs::create_dir(mid.join(DIR)).unwrap();
-        assert_eq!(root_below(&nested, &[dir.path().to_path_buf()]), mid);
+    fn says_a_time_as_a_stamp() {
+        assert_eq!(stamp(0), "19700101-000000");
+        assert_eq!(stamp(1_797_033_600 + 3_725), "20261212-010205");
     }
 
     #[test]
-    fn a_repository_below_a_linked_folder_is_its_own_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().join("x");
-        let inside = repo.join("src");
-        fs::create_dir_all(&inside).unwrap();
-        fs::create_dir(dir.path().join(DIR)).unwrap();
-        assert_eq!(root(&inside), dir.path());
-        fs::create_dir(repo.join(".git")).unwrap();
-        assert_eq!(root(&inside), repo);
-        assert_eq!(root(&repo), repo);
-        // Its own `.docent/`, nearer, still wins.
-        fs::create_dir(inside.join(DIR)).unwrap();
-        assert_eq!(root(&inside), inside);
+    fn the_data_is_kept_in_the_home_and_the_old_moved_there() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("my app");
+        fs::create_dir_all(root.join(DIR).join(CONVERSATIONS)).unwrap();
+        fs::write(root.join(DIR).join(CONVERSATIONS).join("s.jsonl"), "{}\n").unwrap();
+        fs::write(root.join(DIR).join("memory.md"), "- tabs\n").unwrap();
+        fs::create_dir_all(root.join(DIR).join("skills")).unwrap();
+        fs::write(root.join(DIR).join("skills/x.md"), "x").unwrap();
+        // A folder with no manifest isn't given one by reading.
+        let bare = parent.path().join("bare");
+        fs::create_dir(&bare).unwrap();
+        assert!(data(&bare).is_none() && !bare.join(DIR).exists());
+
+        link(&root, "p-data").unwrap();
+        let dir = data(&root).unwrap();
+        assert!(dir.starts_with(data_home()), "{}", dir.display());
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("my_app-") && name.len() == "my_app-".len() + 15, "{}", name);
+        // The same folder every time, and in the manifest.
+        assert_eq!(data_dir(&root).unwrap(), dir);
+        assert_eq!(Manifest::load(&root).unwrap().data.as_deref(), Some(name.as_str()));
+        // What was in the project's `.docent/` is moved; the skills stay.
+        assert_eq!(fs::read_to_string(dir.join("conversations/s.jsonl")).unwrap(), "{}\n");
+        assert_eq!(fs::read_to_string(dir.join("memory.md")).unwrap(), "- tabs\n");
+        assert!(!root.join(DIR).join(CONVERSATIONS).exists() && !root.join(DIR).join("memory.md").exists());
+        assert!(root.join(DIR).join("skills/x.md").exists());
+        assert_eq!(conversation_dir("p-data"), Some(dir.join(CONVERSATIONS)));
+        let _ = fs::remove_dir_all(data_home());
+        let _ = fs::remove_file(Folders::path());
     }
 
     #[test]
@@ -734,7 +800,7 @@ mod tests {
         assert_eq!(workspace("p1", &inside), Some(inside.clone()));
         link(&a, "p1").unwrap();
         assert_eq!(workspace("p1", &inside), Some(a.clone()));
-        assert!(workspace("p2", &inside).is_none());
+        assert!(workspace("p2", &a).is_none());
         link(&b, "p2").unwrap();
         assert_eq!(workspace("p2", &inside), Some(b.clone()));
         let _ = fs::remove_file(Folders::path());
@@ -761,19 +827,19 @@ mod tests {
         assert!(!saved.contains("documents"), "{}", saved);
         assert_eq!(stored_name(&json!({"path": "/inbox/documents/README.md"})).as_deref(), Some("README.md"));
         assert_eq!(stored_name(&json!({"filename": "a.pdf"})).as_deref(), Some("a.pdf"));
-        assert_eq!(fs::read_to_string(dir.path().join(DIR).join(".gitignore")).unwrap(), "manifest.json\nconversations/\n");
+        assert_eq!(fs::read_to_string(dir.path().join(DIR).join(".gitignore")).unwrap(), "manifest.json\n");
     }
 
     #[test]
-    fn an_older_gitignore_gains_the_conversations_and_keeps_its_own_lines() {
+    fn an_older_gitignore_gains_the_manifest_and_keeps_its_own_lines() {
         let dir = tempfile::tempdir().unwrap();
         let ignore = dir.path().join(DIR).join(".gitignore");
         fs::create_dir_all(ignore.parent().unwrap()).unwrap();
-        fs::write(&ignore, "manifest.json\nnotes.txt").unwrap();
+        fs::write(&ignore, "conversations/\nnotes.txt").unwrap();
         Manifest::default().save(dir.path()).unwrap();
-        assert_eq!(fs::read_to_string(&ignore).unwrap(), "manifest.json\nnotes.txt\nconversations/\n");
+        assert_eq!(fs::read_to_string(&ignore).unwrap(), "conversations/\nnotes.txt\nmanifest.json\n");
         // Written once: saved again, nothing is added.
         Manifest::default().save(dir.path()).unwrap();
-        assert_eq!(fs::read_to_string(&ignore).unwrap(), "manifest.json\nnotes.txt\nconversations/\n");
+        assert_eq!(fs::read_to_string(&ignore).unwrap(), "conversations/\nnotes.txt\nmanifest.json\n");
     }
 }
