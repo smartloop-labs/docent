@@ -5161,25 +5161,25 @@ impl App {
         lines
     }
 
-    /// The welcome card: the lantern on the left, and on the right the
-    /// project, the agent and the versions; first commands under them.
+    /// The welcome card: the lantern with the name, the account, the models
+    /// and the agent beside it; first commands under them.
     ///
     /// ```text
-    /// ╭─────────────────────────────────────────────────────────────────────────╮
-    /// │                                                                         │
-    /// │   █▀█                             project  notes                        │
-    /// │ ▀█████▀                           model    qwen3.5-2b +1 more           │
-    /// │  █████                            agent    ▰▰▰▱▱▱▱▱▱▱ 31% memory        │
-    /// │  █▀█▀█                            account  someone@example.com          │
-    /// │ ▀▀▀▀▀▀▀                                    CLI 1.0.103 · agent 1.2.53   │
-    /// │ Frontier quality. Local first.                                          │
-    /// │ by Smartloop · ? for shortcuts                                          │
-    /// │                                                                         │
-    /// │ Here are some commands to get you started                               │
-    /// │   /login     sign in for web search and more models                     │
-    /// │   /models    pick a model; the one for your system is marked            │
-    /// │   /status    account, model, agent and versions                         │
-    /// ╰─────────────────────────────────────────────────────────────────────────╯
+    /// ╭──────────────────────────────────────────────────────────────╮
+    /// │                                                              │
+    /// │   █▀█      Docent 1.0.105                                    │
+    /// │ ▀█████▀    someone@example.com                               │
+    /// │  █████     qwen3.5-2b +1 more                                │
+    /// │  █▀█▀█     ▰▰▰▱▱▱▱▱▱▱ 31% memory                             │
+    /// │ ▀▀▀▀▀▀▀                                                      │
+    /// │ Frontier quality. Local first.                               │
+    /// │ by Smartloop · ? for shortcuts                               │
+    /// │                                                              │
+    /// │ Here are some commands to get you started                    │
+    /// │   /login     sign in for web search and more models          │
+    /// │   /models    pick a model; the one for your system is marked │
+    /// │   /status    account, model, agent and versions              │
+    /// ╰──────────────────────────────────────────────────────────────╯
     /// ```
     /// The agent's state at a glance: a green square when it's healthy, the
     /// spinner while it indexes or is first asked, and a red square with what's
@@ -5192,10 +5192,14 @@ impl App {
         }
     }
 
-    /// The card's details, by label: the project, the
-    /// agent's state and memory, who's signed in, and the versions.
-    fn card_details(&self) -> Vec<(&'static str, Vec<Span<'static>>)> {
-        let project = vec![Span::raw(self.project.as_ref().map_or("…".to_string(), |(_, name)| name.clone()))];
+    /// The card's details, a line each beside the lantern: the name and
+    /// version, who's signed in, the models, and the agent's state and
+    /// memory.
+    fn card_details(&self) -> Vec<Vec<Span<'static>>> {
+        let name = vec![
+            Span::styled("Docent", Style::new().fg(accent()).add_modifier(Modifier::BOLD)),
+            Span::styled(format!(" {}", env!("CARGO_PKG_VERSION")), dim()),
+        ];
         // How much memory the enabled models take, which also says it's up;
         // the spinner before it while indexing. Without a figure, the mark
         // alone, as for a problem.
@@ -5218,35 +5222,27 @@ impl App {
             Some(Some(who)) => vec![Span::raw(who.clone())],
             Some(None) => vec![Span::styled("not signed in · /login", dim())],
         };
-        let versions = format!("CLI {} · agent {}", env!("CARGO_PKG_VERSION"), framework::VERSION);
         let model = match self.enabled_models.as_deref() {
             None => vec![Span::styled("…", dim())],
             Some([]) => {
                 let warn = Style::new().fg(Color::Yellow);
-                let mut spans = vec![Span::styled("⚠ none enabled · ", warn), Span::styled("ctrl+o", key_style())];
+                let mut spans = vec![Span::styled("⚠ no model enabled · ", warn), Span::styled("ctrl+o", key_style())];
                 spans.push(Span::styled(" to pick one", warn));
                 spans
             }
             Some([one]) => vec![Span::raw(one.clone())],
             Some([first, rest @ ..]) => vec![Span::raw(first.clone()), Span::styled(format!(" +{} more", rest.len()), dim())],
         };
-        vec![
-            ("project", project),
-            ("model", model),
-            ("agent", agent),
-            ("account", account),
-            ("", vec![Span::styled(versions, dim())]),
-        ]
+        vec![name, account, model, agent]
     }
 
     fn welcome(&self, width: u16) -> Vec<Line<'static>> {
         let width = width as usize;
         let border = dim();
-        let right = self.card_details();
-        // Styled per span: the rows are taken apart into spans below.
+        let details = self.card_details();
         // The lantern, in palette slots: the mark alone, no wordmark.
         let color = Color::Indexed;
-        let mut left: Vec<Line<'static>> = crate::lantern()
+        let lantern: Vec<Line<'static>> = crate::lantern()
             .into_iter()
             .map(|row| {
                 Line::from(
@@ -5265,41 +5261,36 @@ impl App {
                 )
             })
             .collect();
-        left.push(Line::from(Span::styled("Frontier quality. Local first.", dim())));
-        left.push(Line::from(Span::styled("by Smartloop · ? for shortcuts", dim())));
-        let left_width = left.iter().map(Line::width).max().unwrap_or(0) + 4;
         // Room inside the border at most; the card itself is only as wide as
         // what it holds.
         let inner = width.saturating_sub(4);
-
-        // The label, then the value cut to `room`.
-        let row = |label: &str, value: &[Span<'static>], room: usize| {
-            let mut spans = vec![Span::styled(format!("{:<9}", label), dim())];
-            spans.extend(fit(value, room));
-            Line::from(spans)
-        };
-        // Two columns when there's room, else the details under the logo.
-        let body: Vec<Line<'static>> = if inner >= left_width + 30 {
-            (0..left.len().max(right.len()))
+        // The details beside the lantern from its top row, four columns off
+        // its widest, each cut to the room left; under it when that's too
+        // little.
+        let mark = lantern.iter().map(Line::width).max().unwrap_or(0) + 4;
+        let mut body: Vec<Line<'static>> = if inner >= mark + 24 {
+            let room = inner - mark;
+            (0..lantern.len().max(details.len()))
                 .map(|i| {
-                    let mut spans = left.get(i).cloned().unwrap_or_default().spans;
-                    let used: usize = spans.iter().map(|s| s.width()).sum();
-                    spans.push(Span::raw(" ".repeat(left_width.saturating_sub(used))));
-                    if let Some((label, value)) = right.get(i) {
-                        spans.extend(row(label, value, inner.saturating_sub(left_width + 9)).spans);
+                    let mut spans = lantern.get(i).cloned().unwrap_or_default().spans;
+                    if let Some(detail) = details.get(i) {
+                        let used: usize = spans.iter().map(|s| s.width()).sum();
+                        spans.push(Span::raw(" ".repeat(mark.saturating_sub(used))));
+                        spans.extend(fit(detail, room));
                     }
                     Line::from(spans)
                 })
                 .collect()
         } else {
-            let mut body = left;
+            let mut body = lantern;
             body.push(Line::default());
-            body.extend(right.iter().map(|(l, v)| row(l, v, inner.saturating_sub(9))));
+            body.extend(details.iter().map(|d| Line::from(fit(d, inner))));
             body
         };
+        body.push(Line::from(Span::styled("Frontier quality. Local first.", dim())));
+        body.push(Line::from(Span::styled("by Smartloop · ? for shortcuts", dim())));
 
         // First commands, under the logo and details, when there's room.
-        let mut body = body;
         let tips = getting_started();
         if tips.iter().all(|t| t.width() <= inner) {
             body.push(Line::default());
@@ -9850,14 +9841,19 @@ mod tests {
         // Short: the banner sits just above the prompt. The lantern's top is
         // the row above its widest.
         let banner = rows.iter().position(|r| r.contains("▀█████▀")).expect(&text) - 1;
-        assert!(rows[banner].contains("█▀█") && rows[banner].contains("project  Default"), "{}", text);
-        // What the project holds isn't on the card.
+        // The project isn't on the card, nor what it holds.
+        assert!(!text.contains("project") && !text.contains("Default"), "{}", text);
         assert!(!text.contains("docs ·") && !text.contains("connections"), "{}", text);
-        assert!(rows[banner + 1].contains("model    …"), "{}", text);
-        assert!(rows[banner + 2].contains(&format!("agent    {}", app.spinner())), "{}", text);
-        assert!(rows[banner + 3].contains("account  …"), "{}", text);
-        let versions = format!("CLI {} · agent {}", env!("CARGO_PKG_VERSION"), framework::VERSION);
-        assert!(rows[banner + 4].contains("▀▀▀▀▀▀▀") && rows[banner + 4].contains(&versions), "{}", text);
+        // A line each beside the lantern, from its top row, four columns
+        // off its widest: the name and version, the account, the models,
+        // the agent.
+        assert!(rows[banner].contains(&format!("█▀█      Docent {}", env!("CARGO_PKG_VERSION"))), "{}", text);
+        assert!(rows[banner + 1].contains("▀█████▀    …"), "{}", text);
+        assert!(rows[banner + 2].contains("█████     …"), "{}", text);
+        assert!(rows[banner + 3].contains(&format!("█▀█▀█     {}", app.spinner())), "{}", text);
+        assert!(!text.contains(&format!("agent {}", framework::VERSION)), "{}", text);
+        assert_eq!(text.matches("Docent").count(), 1, "{}", text);
+        assert!(rows[banner + 4].contains("▀▀▀▀▀▀▀"), "{}", text);
         assert!(rows[banner + 5].contains("Frontier quality. Local first."), "{}", text);
         assert!(rows[banner + 6].contains("by Smartloop"), "{}", text);
 
@@ -9871,20 +9867,19 @@ mod tests {
         app.apply(AppEvent::Connections("p0".into(), Vec::new()));
         app.apply(AppEvent::Account(Some("mehfuz@smartloop.ai".into())));
         let filled = screen(&app, 80, 30);
-        assert!(filled.contains("project  Default"), "{}", filled);
         assert!(!filled.contains("5 docs"), "{}", filled);
-        assert!(filled.contains("agent    ▰▰▰▱▱▱▱▱▱▱ 31% memory"), "{}", filled);
+        assert!(filled.contains("█▀█▀█     ▰▰▰▱▱▱▱▱▱▱ 31% memory"), "{}", filled);
         app.apply(AppEvent::Agent(app.project.as_ref().map(|p| p.0.clone()), Some(state("indexing"))));
-        assert!(screen(&app, 80, 30).contains(&format!("agent    {} ▰▰▰▱▱▱▱▱▱▱ 31% memory", app.spinner())));
+        assert!(screen(&app, 80, 30).contains(&format!("{} ▰▰▰▱▱▱▱▱▱▱ 31% memory", app.spinner())));
         app.apply(AppEvent::Agent(app.project.as_ref().map(|p| p.0.clone()), Some(crate::AgentState { memory: None, ..state("healthy") })));
         // No figure to draw: the square says it's up.
-        assert!(screen(&app, 80, 30).contains("agent    ■ "));
-        assert!(filled.contains("account  mehfuz@smartloop.ai"), "{}", filled);
+        assert!(screen(&app, 80, 30).contains("█▀█▀█     ■ "));
+        assert!(filled.contains("▀█████▀    mehfuz@smartloop.ai"), "{}", filled);
         assert!(!filled.contains("healthy"), "{}", filled);
         app.apply(AppEvent::Account(None));
-        assert!(screen(&app, 80, 30).contains("account  not signed in · /login"));
+        assert!(screen(&app, 80, 30).contains("not signed in · /login"));
         app.apply(AppEvent::Agent(app.project.as_ref().map(|p| p.0.clone()), None));
-        assert!(screen(&app, 80, 30).contains("agent    ■ not responding"));
+        assert!(screen(&app, 80, 30).contains("█▀█▀█     ■ not responding"));
         // Only as wide as what it holds, not the screen.
         let wide = screen(&app, 120, 30);
         let top = wide.lines().find(|r| r.starts_with('╭')).expect(&wide);
@@ -9906,15 +9901,14 @@ mod tests {
         let mut app = app();
         app.phase = Phase::Ready;
         app.project = Some(("p1".into(), "Default".into()));
-        // Too narrow for two columns: the lantern alone is narrow, so this
-        // takes a narrower screen than the wordmark did.
-        let text = screen(&app, 60, 30);
+        // Too narrow to set the details beside the lantern.
+        let text = screen(&app, 36, 30);
         let rows: Vec<&str> = text.lines().collect();
         let banner = rows.iter().position(|r| r.contains("▀█████▀")).expect(&text) - 1;
-        assert!(rows[banner].contains("█▀█") && !rows[banner].contains("project"), "{}", text);
+        assert!(rows[banner].contains("█▀█") && !rows[banner].contains("Docent"), "{}", text);
         assert!(rows[banner + 1].contains("▀█████▀") && !text.contains(crate::BANNER[0]), "{}", text);
-        assert!(rows[banner + 5].contains("Frontier quality. Local first."), "{}", text);
-        assert!(rows[banner + 8].contains("project  Default"), "{}", text);
+        assert!(rows[banner + 6].contains("Docent"), "{}", text);
+        assert!(rows[banner + 10].contains("Frontier quality. Local first.") && !text.contains("project"), "{}", text);
     }
 
     /// Writes the README screenshot's screen, cell by cell, to the JSON file
@@ -10462,12 +10456,12 @@ mod tests {
         };
         app.apply(AppEvent::Models(Ok(vec![row("big", false, false), row("small", true, false)])));
         let text = screen(&app, 120, 30);
-        assert!(text.contains("model    ⚠ none enabled · ctrl+o to pick one"), "{}", text);
+        assert!(text.contains("⚠ no model enabled · ctrl+o to pick one"), "{}", text);
         assert!(text.contains("Recommended for your system: small"), "{}", text);
         assert!(text.contains("Ask anything"), "{}", text);
         app.apply(AppEvent::Models(Ok(vec![row("big", false, true), row("small", true, true)])));
         let text = screen(&app, 120, 30);
-        assert!(text.contains("model    big +1 more"), "{}", text);
+        assert!(text.contains("big +1 more"), "{}", text);
         assert!(text.contains("Ask anything"), "{}", text);
     }
 
