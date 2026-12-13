@@ -5481,9 +5481,9 @@ checksum = "5b3dc8af474f516a851ff4bd12db780f948b9250ad37211e4eec0bccea54e01b"
 
 [[package]]
 name = "smartloop"
-version = "1.2.53"
+version = "1.2.55"
 source = "sparse+https://dl.smartloop.ai/crates/"
-checksum = "610c5410a02ab5c8d16d2d0a3d9626044cd423658dbfe491cde4f616b7ef15bd"
+checksum = "8b657bc33e00cda12221c4d458873a8157514ea564df57dfde1457b798fd007c"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -5525,7 +5525,6 @@ dependencies = [
  "parking_lot",
  "prost",
  "prost-types",
- "protoc-bin-vendored",
  "quick-xml 0.41.0",
  "rand 0.10.3",
  "regex",
@@ -5537,6 +5536,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "shlex 2.0.1",
+ "smartloop-model-server",
  "sysinfo 0.36.1",
  "tempfile",
  "thiserror 2.0.21",
@@ -5546,7 +5546,6 @@ dependencies = [
  "toml",
  "tonic",
  "tonic-prost",
- "tonic-prost-build",
  "tower",
  "tower-http 0.7.1",
  "tracing",
@@ -5557,6 +5556,48 @@ dependencies = [
  "uuid",
  "walkdir",
  "zip 7.4.0",
+]
+
+[[package]]
+name = "smartloop-model-server"
+version = "1.2.55"
+source = "sparse+https://dl.smartloop.ai/crates/"
+checksum = "42bb99da07276fd5e3bc36b211788f85492cd578daf323a013a3110686c2b296"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "base64 0.23.1",
+ "chrono",
+ "futures",
+ "hex",
+ "http",
+ "hyper-util",
+ "indexmap",
+ "libc",
+ "llama-cpp-2",
+ "minijinja",
+ "minijinja-contrib",
+ "ndarray",
+ "once_cell",
+ "parking_lot",
+ "prost",
+ "protoc-bin-vendored",
+ "regex",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "sysinfo 0.36.1",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
