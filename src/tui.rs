@@ -1827,6 +1827,8 @@ struct App {
     models_checked: bool,
     /// This month's credits, read with `search`.
     credits: Option<CreditUsage>,
+    /// The tip under the welcome card, put away with Esc.
+    tip_dismissed: bool,
     /// The session and project last recorded together, so each pair is
     /// written once.
     remembered: Option<(String, String)>,
@@ -1918,6 +1920,7 @@ impl App {
             update: None,
             models_checked: false,
             credits: None,
+            tip_dismissed: false,
             remembered: None,
             resuming,
             greeted: false,
@@ -4432,6 +4435,9 @@ impl App {
                 self.entries.push(Entry::Notice(format!("Stopped: {}", one_line(&stopped))));
                 self.scroll_back = 0;
             }
+            // Esc on an empty prompt, with nothing else to stop, puts the
+            // welcome card's tip away.
+            KeyCode::Esc if self.input.is_empty() && !self.tip_dismissed => self.tip_dismissed = true,
             // On an empty prompt, Tab turns auto-approve on or off: whether
             // a reply's commands run without asking.
             KeyCode::Tab if self.input.is_empty() && !self.secret() => {
@@ -5173,7 +5179,6 @@ impl App {
     /// │  █████     qwen3.5-2b +1 more                                │
     /// │  █▀█▀█     ▰▰▰▱▱▱▱▱▱▱ 31% memory                             │
     /// │ ▀▀▀▀▀▀▀    ~/source/docent                                   │
-    /// │ ? for shortcuts                                              │
     /// │                                                              │
     /// │ Here are some commands to get you started                    │
     /// │   /login     sign in for web search and more models          │
@@ -5297,7 +5302,6 @@ impl App {
             body.extend(details.iter().map(|d| Line::from(fit(d, inner))));
             body
         };
-        body.push(Line::from(Span::styled("? for shortcuts", dim())));
 
         // First commands, under the logo and details, when there's room.
         let tips = getting_started();
@@ -5386,9 +5390,13 @@ impl App {
     }
 
     /// The welcome card that opens the conversation, like a first message,
-    /// and scrolls away with it, with the setup's card and failure.
+    /// and scrolls away with it, with the tip under it till Esc puts it
+    /// away, and the setup's card and failure.
     fn head_lines(&self, width: u16) -> Vec<Line<'static>> {
         let mut lines = self.welcome(width);
+        if !self.tip_dismissed {
+            lines.extend(tip());
+        }
         if let Some(e) = &self.setup.failure {
             lines.push(Line::default());
             lines.push(error_line(e));
@@ -7336,6 +7344,31 @@ fn getting_started() -> Vec<Line<'static>> {
         command("/login", "sign in for web search and more models"),
         command("/models", "pick a model; the one for your system is marked"),
         command("/status", "account, model, agent and versions"),
+    ]
+}
+
+/// Under the welcome card, a bar down its left:
+///
+/// ```text
+/// ▎ Press ? for the shortcuts
+/// ▎ Tab on an empty prompt turns auto-approve on or off.
+/// ▎ esc to dismiss
+/// ```
+fn tip() -> Vec<Line<'static>> {
+    let bar = || Span::styled("▎ ", Style::new().fg(accent()));
+    vec![
+        Line::from(vec![
+            bar(),
+            Span::styled("Press ", Style::new().add_modifier(Modifier::BOLD)),
+            Span::styled("?", key_style().add_modifier(Modifier::BOLD)),
+            Span::styled(" for the shortcuts", Style::new().add_modifier(Modifier::BOLD)),
+        ]),
+        Line::from(vec![
+            bar(),
+            Span::styled("Tab", key_style()),
+            Span::styled(" on an empty prompt turns auto-approve on or off.", dim()),
+        ]),
+        Line::from(vec![bar(), Span::styled("esc", key_style()), Span::styled(" to dismiss", dim())]),
     ]
 }
 
@@ -9865,7 +9898,7 @@ mod tests {
         assert!(!text.contains(&format!("agent {}", framework::VERSION)), "{}", text);
         assert_eq!(text.matches("Docent").count(), 1, "{}", text);
         assert!(!text.contains("Frontier quality"), "{}", text);
-        assert!(rows[banner + 5].contains("? for shortcuts") && !text.contains("Smartloop"), "{}", text);
+        assert!(!text.contains("Smartloop") && !text.contains("for shortcuts"), "{}", text);
 
         // Filled in as the agent and the platform answer.
         let state = |state: &str| crate::AgentState { state: state.into(), memory: Some(31), documents: 5, pending: 0 };
@@ -9899,10 +9932,16 @@ mod tests {
         let wide = screen(&app, 120, 30);
         let top = wide.lines().find(|r| r.starts_with('╭')).expect(&wide);
         assert!(top.ends_with('╮') && top.chars().count() < 100, "{}", wide);
-        assert!(rows[banner + 7].contains("Here are some commands to get you started"), "{}", text);
-        assert!(rows[banner + 8].contains("/login"), "{}", text);
+        assert!(rows[banner + 6].contains("Here are some commands to get you started"), "{}", text);
+        assert!(rows[banner + 7].contains("/login"), "{}", text);
         assert!(!text.contains("search the web"), "{}", text);
-        assert!(rows[banner - 2].starts_with('╭') && rows[banner + 11].starts_with('╰'), "{}", text);
+        assert!(rows[banner - 2].starts_with('╭') && rows[banner + 10].starts_with('╰'), "{}", text);
+        // Under the card, a tip with a bar down its left, till Esc puts it away.
+        assert!(rows[banner + 11].starts_with("▎ Press ? for the shortcuts"), "{}", text);
+        assert!(rows[banner + 12].contains("Tab on an empty prompt") && rows[banner + 13].contains("esc to dismiss"), "{}", text);
+        app.key_edit(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let gone = screen(&app, 100, 24);
+        assert!(!gone.contains("for the shortcuts") && gone.contains("▀█████▀"), "{}", gone);
         for i in 0..40 {
             app.entries.push(Entry::Notice(format!("line {}", i)));
         }
