@@ -16,7 +16,8 @@
 //!
 //! Skills are `.docent/skills/<name>.md` or `.docent/skills/<name>/SKILL.md`;
 //! they are the part of `.docent/` meant to be committed, the manifest is
-//! local. `push_skills` brings the project's skills in line with them, when
+//! local. A `README.md` written with the first manifest says what the folder
+//! is, for whoever comes across it in the repository. `push_skills` brings the project's skills in line with them, when
 //! the chat opens the project and after a reply writes one.
 
 use std::collections::{BTreeMap, HashSet};
@@ -34,6 +35,11 @@ use crate::{error_message, projects_url, request_json};
 
 pub const DIR: &str = ".docent";
 const MANIFEST: &str = "manifest.json";
+/// What `.docent/` is, for whoever finds it in the repository: written when
+/// the folder is first linked, and never again, so an edit or a deletion
+/// stays.
+const README: &str = "README.md";
+const README_TEXT: &str = include_str!("docent-folder-readme.md");
 const SKILLS: &str = "skills";
 /// Where the agent keeps the project's conversations, one `<session>.jsonl`
 /// each, in the project's data folder.
@@ -106,6 +112,9 @@ impl Manifest {
         let dir = root.join(DIR);
         fs::create_dir_all(&dir).map_err(|e| format!("Failed to create {}: {}", dir.display(), e))?;
         ignore_local(&dir);
+        if !dir.join(MANIFEST).exists() && !dir.join(README).exists() {
+            let _ = fs::write(dir.join(README), README_TEXT);
+        }
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         let tmp = dir.join(format!("{}.tmp", MANIFEST));
         fs::write(&tmp, text + "\n").map_err(|e| format!("Failed to write {}: {}", tmp.display(), e))?;
@@ -663,6 +672,25 @@ mod tests {
 
     fn entry(content: &str) -> Entry {
         Entry { hash: hash(content), remote: "r".into(), synced_at: 0 }
+    }
+
+    #[test]
+    fn the_first_link_explains_the_folder_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let readme = dir.path().join(DIR).join(README);
+        Manifest { project: Some("p".into()), ..Default::default() }.save(dir.path()).unwrap();
+        let text = fs::read_to_string(&readme).unwrap();
+        assert!(text.starts_with("# .docent") && text.contains("skills/") && text.contains("smartloop.ai/install"), "{text}");
+        // Not again once the folder is linked: a deletion stays, and so does an edit.
+        fs::remove_file(&readme).unwrap();
+        Manifest { project: Some("q".into()), ..Default::default() }.save(dir.path()).unwrap();
+        assert!(!readme.exists());
+        // Nor over one already there.
+        let other = tempfile::tempdir().unwrap();
+        fs::create_dir_all(other.path().join(DIR)).unwrap();
+        fs::write(other.path().join(DIR).join(README), "ours\n").unwrap();
+        Manifest::default().save(other.path()).unwrap();
+        assert_eq!(fs::read_to_string(other.path().join(DIR).join(README)).unwrap(), "ours\n");
     }
 
     #[test]
