@@ -21,6 +21,7 @@ mod lsp;
 mod mcp;
 mod prerun;
 mod progress;
+mod remote;
 mod sessions;
 mod skills;
 mod summary;
@@ -198,17 +199,22 @@ enum AgentCommands {
     Stop,
 }
 
-/// Base URL of the Smartloop agent, overridable for non-default installs.
+/// Base URL of the Smartloop agent: `SMARTLOOP_API_URL`, else the agent a
+/// tool such as nearbox has pointed this CLI at (see [`remote`]), else the
+/// local one.
 pub fn base_url() -> String {
     let base = std::env::var("SMARTLOOP_API_URL")
-        .unwrap_or_else(|_| format!("http://localhost:{}", framework::port()));
+        .ok()
+        .or_else(|| remote::get().map(|r| r.url.clone()))
+        .unwrap_or_else(|| format!("http://localhost:{}", framework::port()));
     base.trim_end_matches('/').to_string()
 }
 
 /// True when the CLI talks to the agent it manages itself: the default local
-/// endpoint rather than a `SMARTLOOP_API_URL` someone else runs.
+/// endpoint rather than a `SMARTLOOP_API_URL` or [`remote`] agent someone
+/// else runs.
 pub fn is_local() -> bool {
-    std::env::var("SMARTLOOP_API_URL").is_err()
+    std::env::var("SMARTLOOP_API_URL").is_err() && remote::get().is_none()
 }
 
 pub fn api_url() -> String {
@@ -1176,12 +1182,20 @@ fn main() {
 
     // Bare `docent` is `docent run`, options and all.
     let command = args.command.unwrap_or(Commands::Run(args.run));
+    // A remote agent that's been pointed at is reached first: its tunnel
+    // reopened, its machine started.
+    if !matches!(command, Commands::Agent { command: AgentCommands::Stop }) {
+        remote::reach();
+    }
     match command {
         Commands::Agent { command } => match command {
             AgentCommands::Status => agent_status(&Client::new()),
             AgentCommands::Start => {
                 if !is_local() {
-                    fail("SMARTLOOP_API_URL is set; start that agent where it runs".to_string());
+                    fail(format!(
+                        "docent talks to the agent at {}; start that agent where it runs (DOCENT_LOCAL=1 for this machine's)",
+                        base_url()
+                    ));
                 }
                 framework::start(&Client::new(), &base_url());
             }
