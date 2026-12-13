@@ -29,7 +29,8 @@ mod tui;
 mod update;
 mod usage;
 
-/// The Docent wordmark: `--help`, the setup checklist and the welcome card.
+/// The Docent wordmark: `--help` and the setup checklist (the welcome card
+/// shows the lantern alone).
 /// `install.sh` prints its own copy.
 pub const BANNER: [&str; 3] = [
     "█▀▀▀▄ ▄▀▀▀▄ ▄▀▀▀▀ █▀▀▀▀ █▄  █ ▀▀█▀▀",
@@ -75,6 +76,16 @@ pub struct LogoCell {
 /// wordmark beside it, centered on it, both in pink. The lantern's empty
 /// side columns are left off.
 pub fn logo() -> Vec<Vec<LogoCell>> {
+    mark(true)
+}
+
+/// The lantern alone, without the wordmark: the welcome card's mark.
+pub fn lantern() -> Vec<Vec<LogoCell>> {
+    mark(false)
+}
+
+/// The lantern, and the wordmark beside it when `wordmark`.
+fn mark(wordmark: bool) -> Vec<Vec<LogoCell>> {
     let plain = |ch| LogoCell { ch, fg: None, bg: None };
     let word = |word: &str| -> Vec<LogoCell> {
         word.chars().map(|ch| if ch == ' ' { plain(ch) } else { LogoCell { ch, fg: Some(PINK), bg: None } }).collect()
@@ -98,7 +109,7 @@ pub fn logo() -> Vec<Vec<LogoCell>> {
         .map(|r| {
             let mut cells: Vec<LogoCell> =
                 (1..LANTERN[0].len() - 1).map(|x| cell(pixel(x, 2 * r), pixel(x, 2 * r + 1))).collect();
-            if let Some(word_row) = r.checked_sub(top).and_then(|i| BANNER.get(i)) {
+            if let Some(word_row) = r.checked_sub(top).and_then(|i| BANNER.get(i)).filter(|_| wordmark) {
                 cells.extend("  ".chars().map(plain));
                 cells.extend(word(word_row));
             }

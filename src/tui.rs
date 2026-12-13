@@ -5161,25 +5161,25 @@ impl App {
         lines
     }
 
-    /// The welcome card: the logo on the left, and on the right the
+    /// The welcome card: the lantern on the left, and on the right the
     /// project, the agent and the versions; first commands under them.
     ///
     /// ```text
-    /// ╭──────────────────────────────────────────────────────────────────────────────────────╮
-    /// │                                                                                      │
-    /// │   █▀█                                           project  notes                       │
-    /// │ ▀█████▀  █▀▀▀▄ ▄▀▀▀▄ ▄▀▀▀▀ █▀▀▀▀ █▄  █ ▀▀█▀▀    model    qwen3.5-2b +1 more          │
-    /// │  █████   █   █ █   █ █     █▀▀▀  █ ▀▄█   █      agent    ▰▰▰▱▱▱▱▱▱▱ 31% memory       │
-    /// │  █▀█▀█   ▀▀▀▀   ▀▀▀   ▀▀▀▀ ▀▀▀▀▀ ▀   ▀   ▀      account  someone@example.com         │
-    /// │ ▀▀▀▀▀▀▀                                                  CLI 1.0.42 · agent 1.2.10   │
-    /// │ Frontier quality. Local first.                                                       │
-    /// │ by Smartloop · ? for shortcuts                                                       │
-    /// │                                                                                      │
-    /// │ Here are some commands to get you started                                            │
-    /// │   /login     sign in for web search and more models                                  │
-    /// │   /models    pick a model; the one for your system is marked                         │
-    /// │   /status    account, model, agent and versions                                      │
-    /// ╰──────────────────────────────────────────────────────────────────────────────────────╯
+    /// ╭─────────────────────────────────────────────────────────────────────────╮
+    /// │                                                                         │
+    /// │   █▀█                             project  notes                        │
+    /// │ ▀█████▀                           model    qwen3.5-2b +1 more           │
+    /// │  █████                            agent    ▰▰▰▱▱▱▱▱▱▱ 31% memory        │
+    /// │  █▀█▀█                            account  someone@example.com          │
+    /// │ ▀▀▀▀▀▀▀                                    CLI 1.0.103 · agent 1.2.53   │
+    /// │ Frontier quality. Local first.                                          │
+    /// │ by Smartloop · ? for shortcuts                                          │
+    /// │                                                                         │
+    /// │ Here are some commands to get you started                               │
+    /// │   /login     sign in for web search and more models                     │
+    /// │   /models    pick a model; the one for your system is marked            │
+    /// │   /status    account, model, agent and versions                         │
+    /// ╰─────────────────────────────────────────────────────────────────────────╯
     /// ```
     /// The agent's state at a glance: a green square when it's healthy, the
     /// spinner while it indexes or is first asked, and a red square with what's
@@ -5244,9 +5244,9 @@ impl App {
         let border = dim();
         let right = self.card_details();
         // Styled per span: the rows are taken apart into spans below.
-        // The lantern and the wordmark, in palette slots.
+        // The lantern, in palette slots: the mark alone, no wordmark.
         let color = Color::Indexed;
-        let mut left: Vec<Line<'static>> = crate::logo()
+        let mut left: Vec<Line<'static>> = crate::lantern()
             .into_iter()
             .map(|row| {
                 Line::from(
@@ -9848,8 +9848,8 @@ mod tests {
         let text = screen(&app, 100, 24);
         let rows: Vec<&str> = text.lines().collect();
         // Short: the banner sits just above the prompt. The lantern's top is
-        // the row above the wordmark's.
-        let banner = rows.iter().position(|r| r.contains("█▀▀▀▄ ▄▀▀▀▄")).expect(&text) - 1;
+        // the row above its widest.
+        let banner = rows.iter().position(|r| r.contains("▀█████▀")).expect(&text) - 1;
         assert!(rows[banner].contains("█▀█") && rows[banner].contains("project  Default"), "{}", text);
         // What the project holds isn't on the card.
         assert!(!text.contains("docs ·") && !text.contains("connections"), "{}", text);
@@ -9897,7 +9897,7 @@ mod tests {
             app.entries.push(Entry::Notice(format!("line {}", i)));
         }
         let text = screen(&app, 80, 24);
-        assert!(!text.contains("█▀▀▀▄ ▄▀▀▀▄"), "{}", text);
+        assert!(!text.contains("▀█████▀"), "{}", text);
         assert!(text.contains("line 39"), "{}", text);
     }
 
@@ -9906,11 +9906,13 @@ mod tests {
         let mut app = app();
         app.phase = Phase::Ready;
         app.project = Some(("p1".into(), "Default".into()));
-        let text = screen(&app, 80, 30);
+        // Too narrow for two columns: the lantern alone is narrow, so this
+        // takes a narrower screen than the wordmark did.
+        let text = screen(&app, 60, 30);
         let rows: Vec<&str> = text.lines().collect();
-        let banner = rows.iter().position(|r| r.contains("█▀▀▀▄ ▄▀▀▀▄")).expect(&text) - 1;
+        let banner = rows.iter().position(|r| r.contains("▀█████▀")).expect(&text) - 1;
         assert!(rows[banner].contains("█▀█") && !rows[banner].contains("project"), "{}", text);
-        assert!(rows[banner + 1].contains("▀█████▀  █▀▀▀▄ ▄▀▀▀▄"), "{}", text);
+        assert!(rows[banner + 1].contains("▀█████▀") && !text.contains(crate::BANNER[0]), "{}", text);
         assert!(rows[banner + 5].contains("Frontier quality. Local first."), "{}", text);
         assert!(rows[banner + 8].contains("project  Default"), "{}", text);
     }
@@ -10040,7 +10042,8 @@ mod tests {
             app.scroll(WHEEL_LINES as i32);
         }
         assert_eq!(app.scroll_back, limit);
-        assert!(screen(&app, 80, 24).contains("█▀▀▀▄ ▄▀▀▀▄"), "the top shows the welcome card");
+        assert!(screen(&app, 80, 24).contains("▀█████▀"), "the top shows the welcome card");
+        assert!(!screen(&app, 80, 24).contains(crate::BANNER[0]), "the card shows the lantern alone, no wordmark");
         app.scroll(-1000);
         assert_eq!(app.scroll_back, 0);
         assert!(screen(&app, 80, 24).contains("line 59"));
@@ -11772,7 +11775,7 @@ mod tests {
         app.scroll(i32::MAX / 2);
         // At the top: the start card, all of it, nearly fills the screen.
         let top = screen(&app, 80, 24);
-        assert!(top.contains('╭') && top.contains("█▀▀▀▄ ▄▀▀▀▄"), "{}", top);
+        assert!(top.contains('╭') && top.contains("▀█████▀"), "{}", top);
     }
 
     #[test]
