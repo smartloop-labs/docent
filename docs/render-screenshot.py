@@ -8,12 +8,14 @@ a PNG in a terminal window:
     SCREENSHOT_JSON=/tmp/screen.json cargo test screenshot -- --ignored
     python3 docs/render-screenshot.py /tmp/screen.json docs/tui.png
 
-Needs Pillow. Text is set in Menlo; the symbols it lacks (⏺ and ⎿) and the
-box and block characters are drawn as shapes, so they join up as they do in
-a terminal.
+Needs Pillow. Text is set in Menlo, or DejaVu Sans Mono (which Menlo comes
+from) where there's no Menlo; the symbols it lacks (⏺ and ⎿) and the box and
+block characters are drawn as shapes, so they join up as they do in a
+terminal.
 """
 
 import json
+import os
 import sys
 
 from PIL import Image, ImageDraw, ImageFont
@@ -21,6 +23,11 @@ from PIL import Image, ImageDraw, ImageFont
 SCALE = 2
 FONT_SIZE = 13 * SCALE
 FONT = "/System/Library/Fonts/Menlo.ttc"
+# Elsewhere: DejaVu Sans Mono, regular and bold.
+DEJAVU = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+)
 BACKGROUND = (24, 24, 27)
 FOREGROUND = (212, 212, 216)
 NAMED = {
@@ -58,8 +65,11 @@ def color(cell):
 
 def main(source, target):
     rows = json.load(open(source))
-    regular = ImageFont.truetype(FONT, FONT_SIZE, index=0)
-    bold = ImageFont.truetype(FONT, FONT_SIZE, index=1)
+    if os.path.exists(FONT):
+        regular = ImageFont.truetype(FONT, FONT_SIZE, index=0)
+        bold = ImageFont.truetype(FONT, FONT_SIZE, index=1)
+    else:
+        regular, bold = (ImageFont.truetype(path, FONT_SIZE) for path in DEJAVU)
     cell_w = regular.getlength("M")
     cell_h = int(FONT_SIZE * 1.3)
     pad, bar = 20 * SCALE, 28 * SCALE

@@ -9924,6 +9924,7 @@ mod tests {
         app.agent = Some(crate::AgentState { state: "healthy".into(), memory: Some(42), documents: 12, pending: 0 });
         app.connections = Some((2, 0));
         app.account = Some(Some("you@example.com".into()));
+        app.enabled_models = Some(vec!["sl-mini".into()]);
         // Two of qtop's files as they are, for the reply's edits to show as diffs against.
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("src/lib")).unwrap();
@@ -9986,6 +9987,7 @@ mod tests {
         let color = |c: Color| match c {
             Color::Rgb(r, g, b) => format!("#{:02x}{:02x}{:02x}", r, g, b),
             Color::Indexed(205) => "#ff5faf".to_string(),
+            Color::Indexed(220) => "#ffd700".to_string(),
             Color::Indexed(169) => "#e55d9c".to_string(),
             Color::Indexed(147) => "#b1b9f9".to_string(),
             Color::Reset => String::new(),
