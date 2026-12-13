@@ -5169,7 +5169,7 @@ impl App {
     /// │                                                                         │
     /// │   █▀█                             project  notes                        │
     /// │ ▀█████▀                           model    qwen3.5-2b +1 more           │
-    /// │  █████                            agent    ▰▰▰▱▱▱▱▱▱▱ 31% memory        │
+    /// │  █████  docent                    agent    ▰▰▰▱▱▱▱▱▱▱ 31% memory        │
     /// │  █▀█▀█                            account  someone@example.com          │
     /// │ ▀▀▀▀▀▀▀                                    CLI 1.0.103 · agent 1.2.53   │
     /// │ Frontier quality. Local first.                                          │
@@ -5265,6 +5265,14 @@ impl App {
                 )
             })
             .collect();
+        // The name beside the lantern's middle row, in the accent color: the
+        // lantern alone leaves the space where the wordmark was.  Its last
+        // cell is blank, so one more space sets the name two off the mark.
+        let middle = left.len() / 2;
+        if let Some(middle) = left.get_mut(middle) {
+            middle.spans.push(Span::raw(" "));
+            middle.spans.push(Span::styled("docent", Style::new().fg(accent())));
+        }
         left.push(Line::from(Span::styled("Frontier quality. Local first.", dim())));
         left.push(Line::from(Span::styled("by Smartloop · ? for shortcuts", dim())));
         let left_width = left.iter().map(Line::width).max().unwrap_or(0) + 4;
@@ -9855,6 +9863,9 @@ mod tests {
         assert!(!text.contains("docs ·") && !text.contains("connections"), "{}", text);
         assert!(rows[banner + 1].contains("model    …"), "{}", text);
         assert!(rows[banner + 2].contains(&format!("agent    {}", app.spinner())), "{}", text);
+        // The name sits beside the lantern's middle row, two off the mark.
+        assert!(rows[banner + 2].contains("█  docent"), "{}", text);
+        assert_eq!(text.matches("docent").count(), 1, "{}", text);
         assert!(rows[banner + 3].contains("account  …"), "{}", text);
         let versions = format!("CLI {} · agent {}", env!("CARGO_PKG_VERSION"), framework::VERSION);
         assert!(rows[banner + 4].contains("▀▀▀▀▀▀▀") && rows[banner + 4].contains(&versions), "{}", text);
