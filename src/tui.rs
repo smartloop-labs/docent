@@ -5161,15 +5161,15 @@ impl App {
         lines
     }
 
-    /// The welcome card: the lantern with the name, the description, the
-    /// models, the agent and the folder beside it; first commands under them.
-    /// Who's signed in is left to /status.
+    /// The welcome card: the lantern with the name, the account and its plan,
+    /// the models, the agent and the folder beside it; first commands under
+    /// them.
     ///
     /// ```text
     /// ╭──────────────────────────────────────────────────────────────╮
     /// │                                                              │
     /// │   █▀█      Docent 1.0.105                                    │
-    /// │ ▀█████▀    Frontier quality. Local first.                    │
+    /// │ ▀█████▀    someone@example.com (Pro)                         │
     /// │  █████     qwen3.5-2b +1 more                                │
     /// │  █▀█▀█     ▰▰▰▱▱▱▱▱▱▱ 31% memory                             │
     /// │ ▀▀▀▀▀▀▀    ~/source/docent                                   │
@@ -5193,7 +5193,7 @@ impl App {
     }
 
     /// The card's details, a line each beside the lantern: the name and
-    /// version, the description under it, the models, the agent's state and
+    /// version, who's signed in and on which plan, the models, the agent's state and
     /// memory, and the folder docent runs in, shortened to `room`.
     fn card_details(&self, room: usize) -> Vec<Vec<Span<'static>>> {
         let name = vec![
@@ -5228,10 +5228,21 @@ impl App {
             Some([one]) => vec![Span::raw(one.clone())],
             Some([first, rest @ ..]) => vec![Span::raw(first.clone()), Span::styled(format!(" +{} more", rest.len()), dim())],
         };
-        let description = vec![Span::styled("Frontier quality. Local first.", dim())];
+        // The plan once the credits are in; the address alone till then.
+        let account = match &self.account {
+            None => vec![Span::styled("…", dim())],
+            Some(Some(who)) => {
+                let mut spans = vec![Span::raw(who.clone())];
+                if let Some(credits) = &self.credits {
+                    spans.push(Span::styled(format!(" ({})", credits.plan_label()), dim()));
+                }
+                spans
+            }
+            Some(None) => vec![Span::styled("not signed in · /login", dim())],
+        };
         let here = std::env::current_dir().map(|dir| shown_folder(&dir)).unwrap_or_default();
         let folder = vec![Span::styled(fit_path(&here, room), dim())];
-        vec![name, description, model, agent, folder]
+        vec![name, account, model, agent, folder]
     }
 
     fn welcome(&self, width: u16) -> Vec<Line<'static>> {
@@ -9846,14 +9857,14 @@ mod tests {
         // off its widest: the name and version, the description, the models,
         // the agent, the folder.
         assert!(rows[banner].contains(&format!("█▀█      Docent {}", env!("CARGO_PKG_VERSION"))), "{}", text);
-        assert!(rows[banner + 1].contains("▀█████▀    Frontier quality. Local first."), "{}", text);
+        assert!(rows[banner + 1].contains("▀█████▀    …"), "{}", text);
         assert!(rows[banner + 2].contains("█████     …"), "{}", text);
         assert!(rows[banner + 3].contains(&format!("█▀█▀█     {}", app.spinner())), "{}", text);
         let here = shown_folder(&std::env::current_dir().unwrap());
         assert!(rows[banner + 4].contains(&format!("▀▀▀▀▀▀▀    {}", here)), "{}", text);
         assert!(!text.contains(&format!("agent {}", framework::VERSION)), "{}", text);
         assert_eq!(text.matches("Docent").count(), 1, "{}", text);
-        assert_eq!(text.matches("Frontier quality").count(), 1, "{}", text);
+        assert!(!text.contains("Frontier quality"), "{}", text);
         assert!(rows[banner + 5].contains("? for shortcuts") && !text.contains("Smartloop"), "{}", text);
 
         // Filled in as the agent and the platform answer.
@@ -9873,11 +9884,15 @@ mod tests {
         app.apply(AppEvent::Agent(app.project.as_ref().map(|p| p.0.clone()), Some(crate::AgentState { memory: None, ..state("healthy") })));
         // No figure to draw: the square says it's up.
         assert!(screen(&app, 80, 30).contains("█▀█▀█     ■ "));
-        // Who's signed in is left to /status.
-        assert!(!filled.contains("mehfuz@smartloop.ai"), "{}", filled);
+        // Who's signed in, and the plan once the credits are in.
+        assert!(filled.contains("▀█████▀    mehfuz@smartloop.ai") && !filled.contains("(Pro)"), "{}", filled);
+        app.apply(AppEvent::Credits(Some(CreditUsage {
+            percent_used: Some(24.0), used: None, limit: None, plan: "paid".into(), resets_at: None, requests: 0, tokens: 0,
+        })));
+        assert!(screen(&app, 80, 30).contains("▀█████▀    mehfuz@smartloop.ai (Pro)"));
         assert!(!filled.contains("healthy"), "{}", filled);
         app.apply(AppEvent::Account(None));
-        assert!(!screen(&app, 80, 30).contains("not signed in"));
+        assert!(screen(&app, 80, 30).contains("▀█████▀    not signed in · /login"));
         app.apply(AppEvent::Agent(app.project.as_ref().map(|p| p.0.clone()), None));
         assert!(screen(&app, 80, 30).contains("█▀█▀█     ■ not responding"));
         // Only as wide as what it holds, not the screen.
@@ -9908,7 +9923,7 @@ mod tests {
         assert!(rows[banner].contains("█▀█") && !rows[banner].contains("Docent"), "{}", text);
         assert!(rows[banner + 1].contains("▀█████▀") && !text.contains(crate::BANNER[0]), "{}", text);
         assert!(rows[banner + 6].contains("Docent"), "{}", text);
-        assert!(rows[banner + 7].contains("Frontier quality. Local first.") && !text.contains("project"), "{}", text);
+        assert!(rows[banner + 7].contains("…") && !text.contains("project"), "{}", text);
     }
 
     /// Writes the README screenshot's screen, cell by cell, to the JSON file
