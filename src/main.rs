@@ -570,7 +570,7 @@ pub struct ModelRow {
 pub fn model_rows(client: &Client, project_id: &str) -> Result<Vec<ModelRow>, String> {
     let catalog = request_json(client, format!("{}/models", api_url()), "list models")?;
     let state = project_model_state(client, project_id)?;
-    let (_, total_gb) = smartloop::utils::device_utils::available_memory_gb();
+    let total_gb = agent_memory_gb(client);
     Ok(catalog
         .as_array()
         .cloned()
@@ -648,6 +648,21 @@ impl ModelRow {
     pub fn label(&self) -> &str {
         if self.display_name.is_empty() { &self.name } else { &self.display_name }
     }
+}
+
+/// Memory of the machine the agent runs on, in GiB, for judging which models
+/// fit. That's this machine for the agent docent manages; for one at
+/// `SMARTLOOP_API_URL` (a GPU box, say) it's whatever the agent reports as
+/// `memory_total_gb` on `/health`, and 0 (unknown, so every model is taken to
+/// fit) when it doesn't say: this machine's memory says nothing about it.
+fn agent_memory_gb(client: &Client) -> f64 {
+    if is_local() {
+        return smartloop::utils::device_utils::available_memory_gb().1;
+    }
+    get_json(client, format!("{}/health", base_url()))
+        .and_then(|health| health["memory_total_gb"].as_f64())
+        .filter(|gb| *gb > 0.0)
+        .unwrap_or(0.0)
 }
 
 /// Whether a model of `size_b` billion parameters fits `total_gb` of memory,
