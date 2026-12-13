@@ -5162,8 +5162,8 @@ impl App {
     }
 
     /// The welcome card: the lantern with the name, the description, the
-    /// models and the agent beside it; first commands under them. Who's
-    /// signed in is left to /status.
+    /// models, the agent and the folder beside it; first commands under them.
+    /// Who's signed in is left to /status.
     ///
     /// ```text
     /// ╭──────────────────────────────────────────────────────────────╮
@@ -5172,8 +5172,8 @@ impl App {
     /// │ ▀█████▀    Frontier quality. Local first.                    │
     /// │  █████     qwen3.5-2b +1 more                                │
     /// │  █▀█▀█     ▰▰▰▱▱▱▱▱▱▱ 31% memory                             │
-    /// │ ▀▀▀▀▀▀▀                                                      │
-    /// │ by Smartloop · ? for shortcuts                               │
+    /// │ ▀▀▀▀▀▀▀    ~/source/docent                                   │
+    /// │ ? for shortcuts                                              │
     /// │                                                              │
     /// │ Here are some commands to get you started                    │
     /// │   /login     sign in for web search and more models          │
@@ -5193,9 +5193,9 @@ impl App {
     }
 
     /// The card's details, a line each beside the lantern: the name and
-    /// version, the description under it, the models, and the agent's state and
-    /// memory.
-    fn card_details(&self) -> Vec<Vec<Span<'static>>> {
+    /// version, the description under it, the models, the agent's state and
+    /// memory, and the folder docent runs in, shortened to `room`.
+    fn card_details(&self, room: usize) -> Vec<Vec<Span<'static>>> {
         let name = vec![
             Span::styled("Docent", Style::new().fg(accent()).add_modifier(Modifier::BOLD)),
             Span::styled(format!(" {}", env!("CARGO_PKG_VERSION")), dim()),
@@ -5229,13 +5229,14 @@ impl App {
             Some([first, rest @ ..]) => vec![Span::raw(first.clone()), Span::styled(format!(" +{} more", rest.len()), dim())],
         };
         let description = vec![Span::styled("Frontier quality. Local first.", dim())];
-        vec![name, description, model, agent]
+        let here = std::env::current_dir().map(|dir| shown_folder(&dir)).unwrap_or_default();
+        let folder = vec![Span::styled(fit_path(&here, room), dim())];
+        vec![name, description, model, agent, folder]
     }
 
     fn welcome(&self, width: u16) -> Vec<Line<'static>> {
         let width = width as usize;
         let border = dim();
-        let details = self.card_details();
         // The lantern, in palette slots: the mark alone, no wordmark.
         let color = Color::Indexed;
         let lantern: Vec<Line<'static>> = crate::lantern()
@@ -5266,6 +5267,7 @@ impl App {
         let mark = lantern.iter().map(Line::width).max().unwrap_or(0) + 4;
         let mut body: Vec<Line<'static>> = if inner >= mark + 24 {
             let room = inner - mark;
+            let details = self.card_details(room);
             (0..lantern.len().max(details.len()))
                 .map(|i| {
                     let mut spans = lantern.get(i).cloned().unwrap_or_default().spans;
@@ -5278,12 +5280,13 @@ impl App {
                 })
                 .collect()
         } else {
+            let details = self.card_details(inner);
             let mut body = lantern;
             body.push(Line::default());
             body.extend(details.iter().map(|d| Line::from(fit(d, inner))));
             body
         };
-        body.push(Line::from(Span::styled("by Smartloop · ? for shortcuts", dim())));
+        body.push(Line::from(Span::styled("? for shortcuts", dim())));
 
         // First commands, under the logo and details, when there's room.
         let tips = getting_started();
@@ -9841,16 +9844,17 @@ mod tests {
         assert!(!text.contains("docs ·") && !text.contains("connections"), "{}", text);
         // A line each beside the lantern, from its top row, four columns
         // off its widest: the name and version, the description, the models,
-        // the agent.
+        // the agent, the folder.
         assert!(rows[banner].contains(&format!("█▀█      Docent {}", env!("CARGO_PKG_VERSION"))), "{}", text);
         assert!(rows[banner + 1].contains("▀█████▀    Frontier quality. Local first."), "{}", text);
         assert!(rows[banner + 2].contains("█████     …"), "{}", text);
         assert!(rows[banner + 3].contains(&format!("█▀█▀█     {}", app.spinner())), "{}", text);
-        assert!(rows[banner + 4].trim_end_matches(['│', ' ']).ends_with("▀▀▀▀▀▀▀"), "{}", text);
+        let here = shown_folder(&std::env::current_dir().unwrap());
+        assert!(rows[banner + 4].contains(&format!("▀▀▀▀▀▀▀    {}", here)), "{}", text);
         assert!(!text.contains(&format!("agent {}", framework::VERSION)), "{}", text);
         assert_eq!(text.matches("Docent").count(), 1, "{}", text);
         assert_eq!(text.matches("Frontier quality").count(), 1, "{}", text);
-        assert!(rows[banner + 5].contains("by Smartloop"), "{}", text);
+        assert!(rows[banner + 5].contains("? for shortcuts") && !text.contains("Smartloop"), "{}", text);
 
         // Filled in as the agent and the platform answer.
         let state = |state: &str| crate::AgentState { state: state.into(), memory: Some(31), documents: 5, pending: 0 };
