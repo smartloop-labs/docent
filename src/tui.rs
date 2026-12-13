@@ -5161,17 +5161,18 @@ impl App {
         lines
     }
 
-    /// The welcome card: the lantern on the left, and on the right the
-    /// project, the agent and the versions; first commands under them.
+    /// The welcome card: the lantern and the name on the left, and on the
+    /// right the model, the agent, the account and the versions; first
+    /// commands under them.
     ///
     /// ```text
     /// ╭─────────────────────────────────────────────────────────────────────────╮
     /// │                                                                         │
-    /// │   █▀█                             project  notes                        │
-    /// │ ▀█████▀                           model    qwen3.5-2b +1 more           │
-    /// │  █████  docent                    agent    ▰▰▰▱▱▱▱▱▱▱ 31% memory        │
-    /// │  █▀█▀█                            account  someone@example.com          │
-    /// │ ▀▀▀▀▀▀▀                                    CLI 1.0.103 · agent 1.2.53   │
+    /// │   █▀█                             model    qwen3.5-2b +1 more           │
+    /// │ ▀█████▀                           agent    ▰▰▰▱▱▱▱▱▱▱ 31% memory        │
+    /// │  █████  docent                    account  someone@example.com          │
+    /// │  █▀█▀█                                     CLI 1.0.103 · agent 1.2.53   │
+    /// │ ▀▀▀▀▀▀▀                                                                 │
     /// │ Frontier quality. Local first.                                          │
     /// │ by Smartloop · ? for shortcuts                                          │
     /// │                                                                         │
@@ -5195,7 +5196,6 @@ impl App {
     /// The card's details, by label: the project, the
     /// agent's state and memory, who's signed in, and the versions.
     fn card_details(&self) -> Vec<(&'static str, Vec<Span<'static>>)> {
-        let project = vec![Span::raw(self.project.as_ref().map_or("…".to_string(), |(_, name)| name.clone()))];
         // How much memory the enabled models take, which also says it's up;
         // the spinner before it while indexing. Without a figure, the mark
         // alone, as for a problem.
@@ -5231,7 +5231,6 @@ impl App {
             Some([first, rest @ ..]) => vec![Span::raw(first.clone()), Span::styled(format!(" +{} more", rest.len()), dim())],
         };
         vec![
-            ("project", project),
             ("model", model),
             ("agent", agent),
             ("account", account),
@@ -9858,17 +9857,17 @@ mod tests {
         // Short: the banner sits just above the prompt. The lantern's top is
         // the row above its widest.
         let banner = rows.iter().position(|r| r.contains("▀█████▀")).expect(&text) - 1;
-        assert!(rows[banner].contains("█▀█") && rows[banner].contains("project  Default"), "{}", text);
-        // What the project holds isn't on the card.
+        // The project isn't on the card, nor what it holds.
+        assert!(!text.contains("project") && !text.contains("Default"), "{}", text);
         assert!(!text.contains("docs ·") && !text.contains("connections"), "{}", text);
-        assert!(rows[banner + 1].contains("model    …"), "{}", text);
-        assert!(rows[banner + 2].contains(&format!("agent    {}", app.spinner())), "{}", text);
+        assert!(rows[banner].contains("█▀█") && rows[banner].contains("model    …"), "{}", text);
+        assert!(rows[banner + 1].contains(&format!("agent    {}", app.spinner())), "{}", text);
         // The name sits beside the lantern's middle row, two off the mark.
-        assert!(rows[banner + 2].contains("█  docent"), "{}", text);
+        assert!(rows[banner + 2].contains("█  docent") && rows[banner + 2].contains("account  …"), "{}", text);
         assert_eq!(text.matches("docent").count(), 1, "{}", text);
-        assert!(rows[banner + 3].contains("account  …"), "{}", text);
         let versions = format!("CLI {} · agent {}", env!("CARGO_PKG_VERSION"), framework::VERSION);
-        assert!(rows[banner + 4].contains("▀▀▀▀▀▀▀") && rows[banner + 4].contains(&versions), "{}", text);
+        assert!(rows[banner + 3].contains(&versions), "{}", text);
+        assert!(rows[banner + 4].contains("▀▀▀▀▀▀▀"), "{}", text);
         assert!(rows[banner + 5].contains("Frontier quality. Local first."), "{}", text);
         assert!(rows[banner + 6].contains("by Smartloop"), "{}", text);
 
@@ -9882,7 +9881,6 @@ mod tests {
         app.apply(AppEvent::Connections("p0".into(), Vec::new()));
         app.apply(AppEvent::Account(Some("mehfuz@smartloop.ai".into())));
         let filled = screen(&app, 80, 30);
-        assert!(filled.contains("project  Default"), "{}", filled);
         assert!(!filled.contains("5 docs"), "{}", filled);
         assert!(filled.contains("agent    ▰▰▰▱▱▱▱▱▱▱ 31% memory"), "{}", filled);
         app.apply(AppEvent::Agent(app.project.as_ref().map(|p| p.0.clone()), Some(state("indexing"))));
@@ -9922,10 +9920,10 @@ mod tests {
         let text = screen(&app, 60, 30);
         let rows: Vec<&str> = text.lines().collect();
         let banner = rows.iter().position(|r| r.contains("▀█████▀")).expect(&text) - 1;
-        assert!(rows[banner].contains("█▀█") && !rows[banner].contains("project"), "{}", text);
+        assert!(rows[banner].contains("█▀█") && !rows[banner].contains("model"), "{}", text);
         assert!(rows[banner + 1].contains("▀█████▀") && !text.contains(crate::BANNER[0]), "{}", text);
         assert!(rows[banner + 5].contains("Frontier quality. Local first."), "{}", text);
-        assert!(rows[banner + 8].contains("project  Default"), "{}", text);
+        assert!(rows[banner + 8].contains("model    …") && !text.contains("project"), "{}", text);
     }
 
     /// Writes the README screenshot's screen, cell by cell, to the JSON file
