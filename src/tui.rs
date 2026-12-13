@@ -1827,6 +1827,8 @@ struct App {
     models_checked: bool,
     /// This month's credits, read with `search`.
     credits: Option<CreditUsage>,
+    /// The tip under the welcome card, put away with Esc.
+    tip_dismissed: bool,
     /// The session and project last recorded together, so each pair is
     /// written once.
     remembered: Option<(String, String)>,
@@ -1918,6 +1920,7 @@ impl App {
             update: None,
             models_checked: false,
             credits: None,
+            tip_dismissed: false,
             remembered: None,
             resuming,
             greeted: false,
@@ -4432,6 +4435,9 @@ impl App {
                 self.entries.push(Entry::Notice(format!("Stopped: {}", one_line(&stopped))));
                 self.scroll_back = 0;
             }
+            // Esc on an empty prompt, with nothing else to stop, puts the
+            // welcome card's tip away.
+            KeyCode::Esc if self.input.is_empty() && !self.tip_dismissed => self.tip_dismissed = true,
             // On an empty prompt, Tab turns auto-approve on or off: whether
             // a reply's commands run without asking.
             KeyCode::Tab if self.input.is_empty() && !self.secret() => {
@@ -5161,19 +5167,18 @@ impl App {
         lines
     }
 
-    /// The welcome card: the lantern with the name, the account, the models
-    /// and the agent beside it; first commands under them.
+    /// The welcome card: the lantern with the name, the account and its plan,
+    /// the models, the agent and the folder beside it; first commands under
+    /// them.
     ///
     /// ```text
     /// ╭──────────────────────────────────────────────────────────────╮
     /// │                                                              │
     /// │   █▀█      Docent 1.0.105                                    │
-    /// │ ▀█████▀    someone@example.com                               │
+    /// │ ▀█████▀    someone@example.com (Pro)                         │
     /// │  █████     qwen3.5-2b +1 more                                │
     /// │  █▀█▀█     ▰▰▰▱▱▱▱▱▱▱ 31% memory                             │
-    /// │ ▀▀▀▀▀▀▀                                                      │
-    /// │ Frontier quality. Local first.                               │
-    /// │ by Smartloop · ? for shortcuts                               │
+    /// │ ▀▀▀▀▀▀▀    ~/source/docent                                   │
     /// │                                                              │
     /// │ Here are some commands to get you started                    │
     /// │   /login     sign in for web search and more models          │
@@ -5193,9 +5198,9 @@ impl App {
     }
 
     /// The card's details, a line each beside the lantern: the name and
-    /// version, who's signed in, the models, and the agent's state and
-    /// memory.
-    fn card_details(&self) -> Vec<Vec<Span<'static>>> {
+    /// version, who's signed in and on which plan, the models, the agent's state and
+    /// memory, and the folder docent runs in, shortened to `room`.
+    fn card_details(&self, room: usize) -> Vec<Vec<Span<'static>>> {
         let name = vec![
             Span::styled("Docent", Style::new().fg(accent()).add_modifier(Modifier::BOLD)),
             Span::styled(format!(" {}", env!("CARGO_PKG_VERSION")), dim()),
@@ -5217,11 +5222,6 @@ impl App {
             }
             None => agent.push(self.agent_mark()),
         }
-        let account = match &self.account {
-            None => vec![Span::styled("…", dim())],
-            Some(Some(who)) => vec![Span::raw(who.clone())],
-            Some(None) => vec![Span::styled("not signed in · /login", dim())],
-        };
         let model = match self.enabled_models.as_deref() {
             None => vec![Span::styled("…", dim())],
             Some([]) => {
@@ -5233,13 +5233,26 @@ impl App {
             Some([one]) => vec![Span::raw(one.clone())],
             Some([first, rest @ ..]) => vec![Span::raw(first.clone()), Span::styled(format!(" +{} more", rest.len()), dim())],
         };
-        vec![name, account, model, agent]
+        // The plan once the credits are in; the address alone till then.
+        let account = match &self.account {
+            None => vec![Span::styled("…", dim())],
+            Some(Some(who)) => {
+                let mut spans = vec![Span::raw(who.clone())];
+                if let Some(credits) = &self.credits {
+                    spans.push(Span::styled(format!(" ({})", credits.plan_label()), dim()));
+                }
+                spans
+            }
+            Some(None) => vec![Span::styled("not signed in · /login", dim())],
+        };
+        let here = std::env::current_dir().map(|dir| shown_folder(&dir)).unwrap_or_default();
+        let folder = vec![Span::styled(fit_path(&here, room), dim())];
+        vec![name, account, model, agent, folder]
     }
 
     fn welcome(&self, width: u16) -> Vec<Line<'static>> {
         let width = width as usize;
         let border = dim();
-        let details = self.card_details();
         // The lantern, in palette slots: the mark alone, no wordmark.
         let color = Color::Indexed;
         let lantern: Vec<Line<'static>> = crate::lantern()
@@ -5270,6 +5283,7 @@ impl App {
         let mark = lantern.iter().map(Line::width).max().unwrap_or(0) + 4;
         let mut body: Vec<Line<'static>> = if inner >= mark + 24 {
             let room = inner - mark;
+            let details = self.card_details(room);
             (0..lantern.len().max(details.len()))
                 .map(|i| {
                     let mut spans = lantern.get(i).cloned().unwrap_or_default().spans;
@@ -5282,13 +5296,12 @@ impl App {
                 })
                 .collect()
         } else {
+            let details = self.card_details(inner);
             let mut body = lantern;
             body.push(Line::default());
             body.extend(details.iter().map(|d| Line::from(fit(d, inner))));
             body
         };
-        body.push(Line::from(Span::styled("Frontier quality. Local first.", dim())));
-        body.push(Line::from(Span::styled("by Smartloop · ? for shortcuts", dim())));
 
         // First commands, under the logo and details, when there's room.
         let tips = getting_started();
@@ -5377,9 +5390,13 @@ impl App {
     }
 
     /// The welcome card that opens the conversation, like a first message,
-    /// and scrolls away with it, with the setup's card and failure.
+    /// and scrolls away with it, with the tip under it till Esc puts it
+    /// away, and the setup's card and failure.
     fn head_lines(&self, width: u16) -> Vec<Line<'static>> {
         let mut lines = self.welcome(width);
+        if !self.tip_dismissed {
+            lines.extend(tip());
+        }
         if let Some(e) = &self.setup.failure {
             lines.push(Line::default());
             lines.push(error_line(e));
@@ -7327,6 +7344,31 @@ fn getting_started() -> Vec<Line<'static>> {
         command("/login", "sign in for web search and more models"),
         command("/models", "pick a model; the one for your system is marked"),
         command("/status", "account, model, agent and versions"),
+    ]
+}
+
+/// Under the welcome card, a bar down its left:
+///
+/// ```text
+/// ▎ Press ? for the shortcuts
+/// ▎ Tab on an empty prompt turns auto-approve on or off.
+/// ▎ esc to dismiss
+/// ```
+fn tip() -> Vec<Line<'static>> {
+    let bar = || Span::styled("▎ ", Style::new().fg(accent()));
+    vec![
+        Line::from(vec![
+            bar(),
+            Span::styled("Press ", Style::new().add_modifier(Modifier::BOLD)),
+            Span::styled("?", key_style().add_modifier(Modifier::BOLD)),
+            Span::styled(" for the shortcuts", Style::new().add_modifier(Modifier::BOLD)),
+        ]),
+        Line::from(vec![
+            bar(),
+            Span::styled("Tab", key_style()),
+            Span::styled(" on an empty prompt turns auto-approve on or off.", dim()),
+        ]),
+        Line::from(vec![bar(), Span::styled("esc", key_style()), Span::styled(" to dismiss", dim())]),
     ]
 }
 
@@ -9845,17 +9887,18 @@ mod tests {
         assert!(!text.contains("project") && !text.contains("Default"), "{}", text);
         assert!(!text.contains("docs ·") && !text.contains("connections"), "{}", text);
         // A line each beside the lantern, from its top row, four columns
-        // off its widest: the name and version, the account, the models,
-        // the agent.
+        // off its widest: the name and version, the description, the models,
+        // the agent, the folder.
         assert!(rows[banner].contains(&format!("█▀█      Docent {}", env!("CARGO_PKG_VERSION"))), "{}", text);
         assert!(rows[banner + 1].contains("▀█████▀    …"), "{}", text);
         assert!(rows[banner + 2].contains("█████     …"), "{}", text);
         assert!(rows[banner + 3].contains(&format!("█▀█▀█     {}", app.spinner())), "{}", text);
+        let here = shown_folder(&std::env::current_dir().unwrap());
+        assert!(rows[banner + 4].contains(&format!("▀▀▀▀▀▀▀    {}", here)), "{}", text);
         assert!(!text.contains(&format!("agent {}", framework::VERSION)), "{}", text);
         assert_eq!(text.matches("Docent").count(), 1, "{}", text);
-        assert!(rows[banner + 4].contains("▀▀▀▀▀▀▀"), "{}", text);
-        assert!(rows[banner + 5].contains("Frontier quality. Local first."), "{}", text);
-        assert!(rows[banner + 6].contains("by Smartloop"), "{}", text);
+        assert!(!text.contains("Frontier quality"), "{}", text);
+        assert!(!text.contains("Smartloop") && !text.contains("for shortcuts"), "{}", text);
 
         // Filled in as the agent and the platform answer.
         let state = |state: &str| crate::AgentState { state: state.into(), memory: Some(31), documents: 5, pending: 0 };
@@ -9874,20 +9917,31 @@ mod tests {
         app.apply(AppEvent::Agent(app.project.as_ref().map(|p| p.0.clone()), Some(crate::AgentState { memory: None, ..state("healthy") })));
         // No figure to draw: the square says it's up.
         assert!(screen(&app, 80, 30).contains("█▀█▀█     ■ "));
-        assert!(filled.contains("▀█████▀    mehfuz@smartloop.ai"), "{}", filled);
+        // Who's signed in, and the plan once the credits are in.
+        assert!(filled.contains("▀█████▀    mehfuz@smartloop.ai") && !filled.contains("(Pro)"), "{}", filled);
+        app.apply(AppEvent::Credits(Some(CreditUsage {
+            percent_used: Some(24.0), used: None, limit: None, plan: "paid".into(), resets_at: None, requests: 0, tokens: 0,
+        })));
+        assert!(screen(&app, 80, 30).contains("▀█████▀    mehfuz@smartloop.ai (Pro)"));
         assert!(!filled.contains("healthy"), "{}", filled);
         app.apply(AppEvent::Account(None));
-        assert!(screen(&app, 80, 30).contains("not signed in · /login"));
+        assert!(screen(&app, 80, 30).contains("▀█████▀    not signed in · /login"));
         app.apply(AppEvent::Agent(app.project.as_ref().map(|p| p.0.clone()), None));
         assert!(screen(&app, 80, 30).contains("█▀█▀█     ■ not responding"));
         // Only as wide as what it holds, not the screen.
         let wide = screen(&app, 120, 30);
         let top = wide.lines().find(|r| r.starts_with('╭')).expect(&wide);
         assert!(top.ends_with('╮') && top.chars().count() < 100, "{}", wide);
-        assert!(rows[banner + 8].contains("Here are some commands to get you started"), "{}", text);
-        assert!(rows[banner + 9].contains("/login"), "{}", text);
+        assert!(rows[banner + 6].contains("Here are some commands to get you started"), "{}", text);
+        assert!(rows[banner + 7].contains("/login"), "{}", text);
         assert!(!text.contains("search the web"), "{}", text);
-        assert!(rows[banner - 2].starts_with('╭') && rows[banner + 12].starts_with('╰'), "{}", text);
+        assert!(rows[banner - 2].starts_with('╭') && rows[banner + 10].starts_with('╰'), "{}", text);
+        // Under the card, a tip with a bar down its left, till Esc puts it away.
+        assert!(rows[banner + 11].starts_with("▎ Press ? for the shortcuts"), "{}", text);
+        assert!(rows[banner + 12].contains("Tab on an empty prompt") && rows[banner + 13].contains("esc to dismiss"), "{}", text);
+        app.key_edit(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let gone = screen(&app, 100, 24);
+        assert!(!gone.contains("for the shortcuts") && gone.contains("▀█████▀"), "{}", gone);
         for i in 0..40 {
             app.entries.push(Entry::Notice(format!("line {}", i)));
         }
@@ -9908,7 +9962,7 @@ mod tests {
         assert!(rows[banner].contains("█▀█") && !rows[banner].contains("Docent"), "{}", text);
         assert!(rows[banner + 1].contains("▀█████▀") && !text.contains(crate::BANNER[0]), "{}", text);
         assert!(rows[banner + 6].contains("Docent"), "{}", text);
-        assert!(rows[banner + 10].contains("Frontier quality. Local first.") && !text.contains("project"), "{}", text);
+        assert!(rows[banner + 7].contains("…") && !text.contains("project"), "{}", text);
     }
 
     /// Writes the README screenshot's screen, cell by cell, to the JSON file
