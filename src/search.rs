@@ -256,14 +256,10 @@ pub fn run(root: &Path, args: &Args, budget: usize) -> Found {
         if !start.exists() {
             return refused(format!("Error: there's no `{}` in the project folder.", shown));
         }
-        // A secret named by its path, or one inside it, stays shut.
-        let parts: Vec<&str> = shown.split('/').collect();
-        let secret = parts.iter().enumerate().any(|(i, name)| {
-            let is_dir = i + 1 < parts.len() || start.is_dir();
-            files::guard(name, is_dir) == Guard::Secret
-        });
-        if secret {
-            return refused(format!("Error: `{}` isn't searched: it may hold secrets, such as keys or passwords.", shown));
+        // A secret named by its path, one inside it, or one a link leads
+        // to, stays shut.
+        if files::is_secret(root, &shown, &start) {
+            return refused(format!("Error: `{}` isn't searched: {}.", shown, files::SECRET));
         }
     }
 
@@ -309,6 +305,11 @@ pub fn run(root: &Path, args: &Args, budget: usize) -> Found {
     // Noise is searched when a glob names it; never a secret, nor a
     // repository's history.
     let globbed = overrides.clone();
+    // The project's own `.docent/` is the project's, as `explore` lists it:
+    // its skills, with what its `.gitignore` keeps out of git left out. Not
+    // one in a subfolder, nor in the home folder, where `.docent/` holds
+    // every project's data.
+    let own_docent = shown == "." && crate::docent::refusal(root).is_none();
     let walk = ignore::WalkBuilder::new(&start)
         .require_git(false)
         .hidden(false)
@@ -323,7 +324,8 @@ pub fn run(root: &Path, args: &Args, budget: usize) -> Found {
             match files::guard(&e.file_name().to_string_lossy(), is_dir) {
                 Guard::Open => true,
                 Guard::Secret => false,
-                Guard::Noise => !is_dir && globbed.matched(e.path(), false).is_whitelist(),
+                Guard::Noise if is_dir => own_docent && e.depth() == 1 && e.file_name() == crate::docent::DIR,
+                Guard::Noise => globbed.matched(e.path(), false).is_whitelist(),
             }
         })
         .build();
@@ -514,6 +516,13 @@ mod tests {
             let found = search(dir.path(), &format!(r#"{{"pattern": "budget_for", "path": "{}"}}"#, secret));
             assert!(found.text.contains("may hold secrets"), "{}: {}", secret, found.text);
         }
+        // So does one a link with an innocent name leads to.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join(".env"), dir.path().join("notes.txt")).unwrap();
+            let found = search(dir.path(), r#"{"pattern": "budget_for", "path": "notes.txt"}"#);
+            assert!(found.text.contains("may hold secrets") && !found.text.contains("hunter2"), "{}", found.text);
+        }
         let found = search(dir.path(), r#"{"pattern": "budget_for", "path": "node_modules/dep"}"#);
         assert!(found.text.contains("node_modules/dep/index.js\n1:budget_for()"), "{}", found.text);
         let found = search(dir.path(), r#"{"pattern": "budget_for", "path": "Cargo.lock"}"#);
@@ -651,5 +660,197 @@ mod tests {
         let found = run(dir.path(), &args(r#"{"pattern": "hit", "files_with_matches": true}"#).unwrap(), 5);
         assert_eq!((found.files, found.more), (1, 1), "{}", found.text);
         assert!(found.text.contains("… 1 more file matches, not shown"), "{}", found.text);
+    }
+
+    /// A project whose secrets all hold `hunter2`, as keys and passwords
+    /// would, beside code that names them: what neither tool may ever give.
+    fn secrets() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: &str| {
+            let full = dir.path().join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, text).unwrap();
+        };
+        write("src/lib.rs", "// reads API_KEY from .env\npub fn key() {}\n");
+        write(".env.example", "API_KEY=\n");
+        for secret in [
+            ".env",
+            ".env.local",
+            "deploy/prod.env",
+            "certs/server.pem",
+            "certs/tls.KEY",
+            "certs/client.p12",
+            "id_rsa",
+            "id_ed25519.pub",
+            "credentials-prod.json",
+            ".npmrc",
+            ".netrc",
+            ".git-credentials",
+            "infra/terraform.tfstate",
+            ".git/config",
+            "vendor/dep/.git/config",
+            ".ssh/id_rsa",
+            "config/.aws/credentials",
+            ".docker/config.json",
+            ".kube/config",
+            ".env_dev",
+            ".env-prod",
+            ".envrc",
+            "id_ecdsa",
+            "infra/prod.tfvars",
+            "deploy/secrets.yaml",
+            "certs/putty.ppk",
+            "certs/AuthKey_X.p8",
+            ".vault-token",
+            ".s3cfg",
+            ".boto",
+            "kubeconfig",
+            "gcloud/application_default_credentials.json",
+            "service-account.json",
+        ] {
+            write(secret, "API_KEY=hunter2\n");
+        }
+        // A worktree's `.git` is a file pointing at the repository.
+        write("worktree/.git", "gitdir: /src/repo/.git/worktrees/w\nAPI_KEY=hunter2\n");
+        write("worktree/main.rs", "fn main() {}\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(dir.path().join(".env"), dir.path().join("notes.txt")).unwrap();
+            symlink(dir.path().join(".ssh"), dir.path().join("keys")).unwrap();
+            symlink(dir.path().join("certs/server.pem"), dir.path().join("src/fixture.rs")).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn no_search_gives_a_secret_however_its_asked_for() {
+        let dir = secrets();
+        let full = |path: &str| dir.path().join(path).to_string_lossy().into_owned();
+        let mut calls: Vec<serde_json::Value> = Vec::new();
+        // The whole folder, by patterns that match anything, and every way
+        // of widening the search.
+        for pattern in ["hunter2", "API_KEY", ".", "(?s).*"] {
+            calls.push(serde_json::json!({"pattern": pattern}));
+            calls.push(serde_json::json!({"pattern": pattern, "ignore_case": true, "-C": 5}));
+            calls.push(serde_json::json!({"pattern": pattern, "multiline": true}));
+            calls.push(serde_json::json!({"pattern": pattern, "files_with_matches": true}));
+        }
+        // Globs that name the secrets, every file, or everything but code.
+        for glob in [
+            ".env", "**/.env", "*.env", ".env*", "*.pem", "*.KEY", "**/*.p12", "id_*", "credentials*", ".npmrc",
+            ".git/**", "**/.git/**", ".ssh/*", "**/.aws/**", "*.tfstate", "*", "**", "!*.rs", "**/config*",
+        ] {
+            calls.push(serde_json::json!({"pattern": "hunter2", "glob": [glob]}));
+        }
+        // A secret, the folder it's in, or one inside it, named by path:
+        // relative, dotted, slashed, in full, in another case, or through
+        // a link with an innocent name.
+        for path in [
+            ".env", "./.env", ".//.env", ".env/", "deploy/prod.env", "certs", "certs/./server.pem", "certs/server.pem",
+            "certs/tls.KEY", "id_rsa", ".git", ".git/config", "vendor/dep/.git", "vendor/dep/.git/config", "vendor",
+            ".ssh", ".ssh/id_rsa", "config", "config/.aws", "config/.aws/credentials", ".docker", ".kube/config",
+            ".ENV", "CERTS/SERVER.PEM", "notes.txt", "keys", "keys/id_rsa", "src/fixture.rs", "src/../.env", "../",
+            "worktree", "worktree/.git", ".env_dev", ".envrc", "infra", "infra/prod.tfvars", "deploy/secrets.yaml",
+            "gcloud", "kubeconfig",
+        ] {
+            calls.push(serde_json::json!({"pattern": "hunter2", "path": path}));
+            calls.push(serde_json::json!({"pattern": ".", "path": path, "glob": ["*"]}));
+        }
+        calls.push(serde_json::json!({"pattern": "hunter2", "path": full(".env")}));
+        calls.push(serde_json::json!({"pattern": "hunter2", "path": full("certs")}));
+        for call in calls {
+            let found = search(dir.path(), &call.to_string());
+            assert!(!found.text.contains("=hunter2"), "{}: {}", call, found.text);
+            // Nor are a secret's lines counted, as matches not shown.
+            if call["pattern"] == "hunter2" {
+                assert_eq!((found.matches, found.more), (0, 0), "{}: {}", call, found.text);
+            }
+        }
+        // What's left open is still found: code, and an example `.env`.
+        let found = search(dir.path(), r#"{"pattern": "API_KEY"}"#);
+        assert!(found.text.contains("src/lib.rs") && found.text.contains(".env.example"), "{}", found.text);
+    }
+
+    #[test]
+    fn no_read_gives_a_secret_however_its_asked_for() {
+        let dir = secrets();
+        let mut asked: Vec<String> = [
+            ".env", "./.env", ".env:1-1", ".env/", ".env.local", "deploy/prod.env", "certs/server.pem",
+            "certs/server.pem:1-9", "certs/tls.KEY", "certs/client.p12", "id_rsa", "id_ed25519.pub",
+            "credentials-prod.json", ".npmrc", ".netrc", ".git-credentials", "infra/terraform.tfstate", ".git",
+            ".git/config", "vendor/dep/.git/config", ".ssh", ".ssh/id_rsa", "config/.aws", "config/.aws/credentials",
+            ".docker/config.json", ".kube/config", ".ENV", "CERTS/SERVER.PEM", "notes.txt", "keys", "keys/id_rsa",
+            "src/fixture.rs", "src/../.env", "../.env", "worktree/.git", ".env_dev", ".env-prod", ".envrc", "id_ecdsa",
+            "infra/prod.tfvars", "deploy/secrets.yaml", "certs/putty.ppk", "certs/AuthKey_X.p8", ".vault-token", ".s3cfg",
+            ".boto", "kubeconfig", "gcloud/application_default_credentials.json", "service-account.json",
+        ]
+        .iter()
+        .map(|p| p.to_string())
+        .collect();
+        asked.push(dir.path().join(".env").to_string_lossy().into_owned());
+        asked.push(dir.path().join(".ssh/id_rsa").to_string_lossy().into_owned());
+        // Each alone, so none is cut by the budget, then all at once.
+        for path in &asked {
+            let read = files::explore_files(dir.path(), std::slice::from_ref(path), files::DEFAULT_BUDGET);
+            assert!(!read.text.contains("=hunter2"), "{}: {}", path, read.text);
+            assert!(read.whole.is_empty(), "{}: {:?}", path, read.whole);
+        }
+        let read = files::explore_files(dir.path(), &asked, files::DEFAULT_BUDGET);
+        assert!(!read.text.contains("=hunter2"), "{}", read.text);
+        // Folders that hold secrets list their names, never their lines.
+        for folder in ["certs", "config", "vendor", "worktree", "infra", "deploy", "gcloud", "."] {
+            let read = files::explore_files(dir.path(), &[folder.to_string()], files::DEFAULT_BUDGET);
+            assert!(!read.text.contains("=hunter2"), "{}: {}", folder, read.text);
+        }
+        let read = files::explore_overview(dir.path());
+        assert!(!read.contains("=hunter2"), "{}", read);
+        // An example `.env` names the keys and holds none: it's read.
+        let read = files::explore_files(dir.path(), &[".env.example".to_string()], files::DEFAULT_BUDGET);
+        assert!(read.text.contains("API_KEY="), "{}", read.text);
+    }
+
+    #[test]
+    fn searches_the_projects_own_docent_folder_as_explore_reads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: &str| {
+            let full = dir.path().join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, text).unwrap();
+        };
+        write("main.rs", "fn main() {}\n");
+        write(".docent/skills/review/SKILL.md", "---\nname: review\n---\nRead the diff first.\n");
+        write(".docent/README.md", "What docent keeps here.\n");
+        // What's this machine's is kept out of git, and out of a search.
+        write(".docent/manifest.json", "{\"diff\": \"local\"}\n");
+        write(".docent/.gitignore", "manifest.json\n");
+        // One under a subfolder is no part of this project's own.
+        write("sub/.docent/notes.md", "the diff\n");
+
+        let found = search(dir.path(), r#"{"pattern": "diff"}"#);
+        assert!(found.text.contains(".docent/skills/review/SKILL.md\n4:Read the diff first."), "{}", found.text);
+        assert!(!found.text.contains("manifest.json") && !found.text.contains("sub/.docent"), "{}", found.text);
+        assert_eq!(found.files, 1, "{}", found.text);
+        // As the whole folder, `.` and by its own path alike.
+        for path in [".", "./", ".docent", ".docent/skills"] {
+            let found = search(dir.path(), &format!(r#"{{"pattern": "diff", "path": "{}"}}"#, path));
+            assert!(found.text.contains("SKILL.md\n4:Read the diff first."), "{}: {}", path, found.text);
+            assert!(!found.text.contains("manifest.json"), "{}: {}", path, found.text);
+        }
+        // A subfolder's is still searched when it's asked for.
+        let found = search(dir.path(), r#"{"pattern": "diff", "path": "sub/.docent"}"#);
+        assert!(found.text.contains("sub/.docent/notes.md"), "{}", found.text);
+        // A secret in it stays shut, and a link out of it isn't followed.
+        write(".docent/.env", "API_KEY=hunter2\n");
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            fs::write(outside.path().join("memory.md"), "the diff, API_KEY=hunter2\n").unwrap();
+            std::os::unix::fs::symlink(outside.path(), dir.path().join(".docent/data")).unwrap();
+            let found = search(dir.path(), r#"{"pattern": "diff", "path": ".docent/data"}"#);
+            assert!(found.text.contains("leads outside"), "{}", found.text);
+        }
+        let found = search(dir.path(), r#"{"pattern": "hunter2|diff"}"#);
+        assert!(!found.text.contains("=hunter2") && !found.text.contains("memory.md"), "{}", found.text);
     }
 }

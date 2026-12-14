@@ -106,12 +106,47 @@ pub enum Guard {
 /// are kept.
 const SECRET_DIRS: [&str; 8] = [".git", ".hg", ".svn", ".ssh", ".aws", ".gnupg", ".docker", ".kube"];
 /// Files searched never, by their whole name.
-const SECRET_FILES: [&str; 8] =
-    [".npmrc", ".pypirc", ".netrc", ".git-credentials", ".htpasswd", ".pgpass", "id_rsa", "id_ed25519"];
+const SECRET_FILES: [&str; 17] = [
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    ".git-credentials",
+    ".htpasswd",
+    ".pgpass",
+    ".envrc",
+    ".vault-token",
+    ".s3cfg",
+    ".boto",
+    "kubeconfig",
+    "secrets.yaml",
+    "secrets.yml",
+    "application_default_credentials.json",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+];
+/// SSH keys by how their name starts: `id_dsa`, and the rest of
+/// `SECRET_FILES` named `id_` with their `.pub` and `_sk` forms.
+const KEY_STARTS: [&str; 1] = ["id_dsa"];
 /// Files searched never, by how their name ends.
-const SECRET_ENDINGS: [&str; 9] = [".pem", ".key", ".p12", ".pfx", ".keystore", ".jks", ".tfstate", ".tfstate.backup", ".kdbx"];
-/// Endings of a `.env` file that holds no secrets, only their names.
-const ENV_EXAMPLES: [&str; 4] = [".example", ".sample", ".template", ".dist"];
+const SECRET_ENDINGS: [&str; 13] = [
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".p8",
+    ".ppk",
+    ".keystore",
+    ".jks",
+    ".tfstate",
+    ".tfstate.backup",
+    ".tfvars",
+    ".tfvars.json",
+    ".kdbx",
+];
+/// Endings of a `.env` file that holds no secrets, only their names,
+/// after a `.`, `_` or `-`.
+const ENV_EXAMPLES: [&str; 4] = ["example", "sample", "template", "dist"];
 /// Folders left out of a search besides `SKIPPED`: tools' caches and
 /// state.
 const NOISE_DIRS: [&str; 10] =
@@ -125,20 +160,28 @@ const NOISE_ENDINGS: [&str; 3] = [".min.js", ".min.css", ".map"];
 /// How a search treats the file or folder `name`.
 pub fn guard(name: &str, is_dir: bool) -> Guard {
     let lower = name.to_lowercase();
+    // A worktree's or a submodule's `.git` is a file, pointing at the
+    // repository: as shut as the folder.
+    if SECRET_DIRS.contains(&lower.as_str()) {
+        return Guard::Secret;
+    }
     if is_dir {
-        if SECRET_DIRS.contains(&lower.as_str()) {
-            return Guard::Secret;
-        }
         if SKIPPED.contains(&name) || NOISE_DIRS.contains(&name) {
             return Guard::Noise;
         }
         return Guard::Open;
     }
+    // `.env`, `.env.local`, `.env_dev`, `.env-prod`, `prod.env`: not
+    // `.env.example` or `.env_sample`, nor `.environment.ts`.
+    let example = ENV_EXAMPLES.iter().any(|e| [".", "_", "-"].iter().any(|s| lower.ends_with(&format!("{s}{e}"))));
     let env = lower == ".env"
-        || ((lower.starts_with(".env.") || lower.ends_with(".env")) && !ENV_EXAMPLES.iter().any(|e| lower.ends_with(e)));
+        || ((lower.starts_with(".env.") || lower.starts_with(".env_") || lower.starts_with(".env-") || lower.ends_with(".env"))
+            && !example);
     let key = SECRET_FILES.iter().any(|f| lower == *f || (f.starts_with("id_") && lower.starts_with(f)))
+        || KEY_STARTS.iter().any(|f| lower.starts_with(f))
         || SECRET_ENDINGS.iter().any(|e| lower.ends_with(e))
-        || (lower.starts_with("credentials") && lower.ends_with(".json"));
+        || (lower.starts_with("credentials") && lower.ends_with(".json"))
+        || ((lower.starts_with("service-account") || lower.starts_with("service_account")) && lower.ends_with(".json"));
     if env || key {
         return Guard::Secret;
     }
@@ -527,6 +570,28 @@ pub fn resolve(root: &Path, asked: &str) -> Result<(String, PathBuf), &'static s
     Ok((path.to_string(), full))
 }
 
+/// Whether `path` of `root`, found at `full`, is a secret or inside one,
+/// by its own name or by where a link in it leads: never read or searched,
+/// however it's asked for.
+pub fn is_secret(root: &Path, path: &str, full: &Path) -> bool {
+    let is_dir = full.is_dir();
+    let named = |path: &str| {
+        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+        parts.iter().enumerate().any(|(i, name)| guard(name, i + 1 < parts.len() || is_dir) == Guard::Secret)
+    };
+    if named(path) {
+        return true;
+    }
+    let real_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    full.canonicalize()
+        .ok()
+        .and_then(|real| real.strip_prefix(&real_root).ok().map(|rest| rest.to_string_lossy().replace('\\', "/")))
+        .is_some_and(|rest| named(&rest))
+}
+
+/// Said of a path that `is_secret`, by the tools that refuse it.
+pub const SECRET: &str = "it may hold secrets, such as keys or passwords";
+
 /// `explore` with `paths`: each file's contents, numbered by line, as far as
 /// `budget` characters go, half of it at most for one file; a folder's
 /// files listed. Paths are relative to `root` and stay in it.
@@ -554,6 +619,10 @@ pub fn explore_walk(root: &Path, paths: &[String], budget: usize, seen: &mut See
             }
         };
         let path = path.as_str();
+        if is_secret(root, path, &full) {
+            text.push_str(&format!("\n`{}`: not read; {}\n", asked, SECRET));
+            continue;
+        }
         if is_binary(path) {
             text.push_str(&format!("\n`{}`: build output or debug symbols, not read\n", asked));
             continue;
@@ -2762,14 +2831,93 @@ mod tests {
     }
 
     #[test]
+    fn explore_never_reads_a_secret_however_its_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: &str| {
+            let full = dir.path().join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, text).unwrap();
+        };
+        write(".env", "API_KEY=hunter2\n");
+        write(".env.example", "API_KEY=\n");
+        write("certs/server.pem", "-----BEGIN hunter2\n");
+        write(".git/config", "token = hunter2\n");
+        let asked: Vec<String> = [".env", "./.env:1-1", "certs/server.pem", ".git", ".git/config"]
+            .iter()
+            .map(|p| p.to_string())
+            .chain([dir.path().join(".env").to_string_lossy().into_owned()])
+            .collect();
+        let read = explore_files(dir.path(), &asked, DEFAULT_BUDGET);
+        assert!(!read.text.contains("hunter2"), "{}", read.text);
+        assert_eq!(read.text.matches(SECRET).count(), asked.len(), "{}", read.text);
+        // An example names the keys and holds none.
+        let read = explore_files(dir.path(), &[".env.example".to_string()], DEFAULT_BUDGET);
+        assert!(read.text.contains("API_KEY="), "{}", read.text);
+        // Nor is a secret read through a link with an innocent name.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join(".env"), dir.path().join("notes.txt")).unwrap();
+            let read = explore_files(dir.path(), &["notes.txt".to_string()], DEFAULT_BUDGET);
+            assert!(!read.text.contains("hunter2") && read.text.contains(SECRET), "{}", read.text);
+        }
+    }
+
+    #[test]
     fn searching_keeps_out_secrets_and_sets_aside_noise() {
-        for secret in [".env", ".env.local", "prod.env", "server.PEM", "id_rsa", "id_ed25519.pub", "credentials-prod.json", ".npmrc"] {
+        for secret in [
+            ".env",
+            ".env.local",
+            ".env_dev",
+            ".env-prod",
+            ".envrc",
+            "prod.env",
+            "server.PEM",
+            "id_rsa",
+            "id_ed25519.pub",
+            "id_ecdsa",
+            "id_ecdsa_sk.pub",
+            "id_dsa",
+            "credentials-prod.json",
+            ".npmrc",
+            "prod.tfvars",
+            "terraform.tfvars.json",
+            "secrets.yaml",
+            "secrets.yml",
+            "putty.ppk",
+            "AuthKey_ABC123.p8",
+            ".vault-token",
+            ".s3cfg",
+            ".boto",
+            "kubeconfig",
+            "application_default_credentials.json",
+            "service-account-prod.json",
+            "service_account.json",
+        ] {
             assert_eq!(guard(secret, false), Guard::Secret, "{}", secret);
         }
         for dir in [".git", ".ssh", ".aws"] {
             assert_eq!(guard(dir, true), Guard::Secret, "{}", dir);
         }
-        for open in [".env.example", "env.rs", "keyboard.rs", "monkey.rs", "credentials.rs", "Cargo.toml"] {
+        // A worktree's `.git` is a file.
+        assert_eq!(guard(".git", false), Guard::Secret);
+        assert_eq!(guard(".GIT", false), Guard::Secret);
+        for open in [
+            ".env.example",
+            ".env_sample",
+            ".env-template",
+            ".environment.ts",
+            "env.rs",
+            "keyboard.rs",
+            "monkey.rs",
+            "credentials.rs",
+            "Cargo.toml",
+            "terraform.tfvars.example",
+            "variables.tf",
+            "secrets.rs",
+            "kubeconfig.go",
+            "service.json",
+            "id_card.rs",
+        ] {
             assert_eq!(guard(open, false), Guard::Open, "{}", open);
         }
         for noise in ["Cargo.lock", "app.min.js", "app.js.map"] {
