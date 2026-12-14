@@ -19,6 +19,7 @@ mod links;
 mod lookup;
 mod lsp;
 mod mcp;
+mod media;
 mod prerun;
 mod progress;
 mod remote;

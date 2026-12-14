@@ -360,11 +360,14 @@ pub fn request_body(request: &Request) -> serde_json::Value {
     if let Some(dir) = request.conversation_dir {
         body["conversation_dir"] = serde_json::json!(dir);
     }
-    // Docent's own tools, which it runs: they need a folder. The framework
+    // Docent's own tools, which it runs: they need a folder. After the
+    // shell and `explore` come those for images and PDFs. The framework
     // adds `web_search` and `web_fetch` to whatever is sent here, on every
     // turn, and runs those itself.
     if request.tools {
-        body["tools"] = serde_json::json!([bash_tool(), explore_tool()]);
+        let mut tools = vec![bash_tool(), explore_tool()];
+        tools.extend(crate::media::tools());
+        body["tools"] = serde_json::json!(tools);
         body["tool_choice"] = serde_json::json!("auto");
     }
     body
@@ -500,7 +503,15 @@ async fn stream_turn_once(
         None => crate::telemetry::api_request(&model, usage.as_ref(), started.elapsed()),
     }
 
-    Ok(TurnStats { tokens, elapsed: started.elapsed(), cut_off })
+    Ok(TurnStats { tokens: tokens_written(usage.as_ref(), tokens), elapsed: started.elapsed(), cut_off })
+}
+
+/// The tokens a turn's model wrote: what the agent's `usage` counted, else
+/// the `chunks` of the stream, which is what an agent that sends no usage
+/// leaves to go by. A chunk isn't a token: a tool call comes in one, however
+/// long, so a turn that only called a tool read as "1 tokens".
+fn tokens_written(usage: Option<&Usage>, chunks: u64) -> u64 {
+    usage.map(|u| u.output).filter(|&written| written > 0).unwrap_or(chunks)
 }
 
 /// Why the reply a chunk `event` belongs to ended, when it's the last:
@@ -732,6 +743,16 @@ mod tests {
     }
 
     #[test]
+    fn a_turns_tokens_are_the_agents_count_not_the_streams_chunks() {
+        // A tool call streamed in one chunk: 41 tokens, not 1.
+        let usage = Usage { output: 41, ..Default::default() };
+        assert_eq!(tokens_written(Some(&usage), 1), 41);
+        // No usage frame, or one with no count: the chunks.
+        assert_eq!(tokens_written(None, 7), 7);
+        assert_eq!(tokens_written(Some(&Usage::default()), 7), 7);
+    }
+
+    #[test]
     fn a_usage_frame_reads_as_the_turns_usage() {
         let frame = json!({"object": "chat.usage", "model": "kimi-k2", "prompt_tokens": 900, "completion_tokens": 12,
             "total_tokens": 912, "cache_read_tokens": 800, "cache_creation_tokens": 64, "max_context_tokens": 131072});
@@ -805,7 +826,8 @@ mod tests {
         assert_eq!(body["tools"][0]["function"]["parameters"]["required"], serde_json::json!(["command"]));
         assert_eq!(body["tools"][1]["function"]["name"], crate::files::EXPLORE_TOOL);
         // The web tools are the framework's to offer and run, not sent from here.
-        assert_eq!(body["tools"].as_array().unwrap().len(), 2);
+        let names: Vec<&str> = body["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
+        assert_eq!(names[2..], ["open_image", "read_pdf", "write_pdf"]);
         assert!(body.get("cwd").is_none());
         let roles: Vec<&str> = body["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect();
         assert_eq!(roles, ["system", "user", "assistant", "tool"]);

@@ -41,7 +41,7 @@ ignore = "0.4.33"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 tui-markdown = "0.3.12"
-pulldown-cmark = { version = "0.13", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 unicode-width = "0.2"
 # Line diffs of files a reply changes.
 similar = "3.2.1"
