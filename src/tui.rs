@@ -1672,6 +1672,7 @@ impl Tooling {
             (files, true) => count(files, "file", "files"),
             (files, false) => format!("{} in {}", count(found.matches, "match", "matches"), count(files, "file", "files")),
         };
+        let tally = if found.more > 0 { format!("{}, {} more not shown", tally, found.more) } else { tally };
         let pattern = args.pattern.replace('\n', " ");
         (found.text, format!("Searched for `{}`{} ({})", pattern, place, tally))
     }

@@ -155,6 +155,9 @@ pub struct Found {
     pub text: String,
     pub matches: usize,
     pub files: usize,
+    /// Matching lines past the search's limits, not shown: files, when
+    /// only the files that match are asked for.
+    pub more: usize,
 }
 
 /// The lines one file matched, as they're gathered, and what's left of the
@@ -162,6 +165,8 @@ pub struct Found {
 struct Lines<'a> {
     text: String,
     matches: usize,
+    /// Matching lines past the search's limits: counted, not shown.
+    unshown: usize,
     room: &'a mut usize,
     left: &'a mut usize,
     /// The last line number written, to tell where context breaks.
@@ -205,22 +210,25 @@ impl Sink for Lines<'_> {
             return Ok(false);
         }
         let first = mat.line_number().unwrap_or(0);
-        // A multiline match spans lines: each is shown, each counts.
+        // A multiline match spans lines: each is shown, each counts. Past
+        // the limits, each is still counted, to say how many weren't shown.
         for (i, line) in mat.lines().enumerate() {
-            if *self.left == 0 || !self.line(first + i as u64, line, ':') {
-                return Ok(false);
+            if *self.left > 0 && self.line(first + i as u64, line, ':') {
+                *self.left -= 1;
+                self.matches += 1;
+            } else {
+                self.unshown += 1;
             }
-            *self.left -= 1;
-            self.matches += 1;
         }
         Ok(true)
     }
 
     fn context(&mut self, _: &Searcher, context: &SinkContext<'_>) -> Result<bool, io::Error> {
-        if matches!(context.kind(), SinkContextKind::Other) {
+        if matches!(context.kind(), SinkContextKind::Other) || *self.left == 0 {
             return Ok(true);
         }
-        Ok(self.line(context.line_number().unwrap_or(0), context.bytes(), '-'))
+        self.line(context.line_number().unwrap_or(0), context.bytes(), '-');
+        Ok(true)
     }
 }
 
@@ -228,7 +236,7 @@ impl Sink for Lines<'_> {
 /// `budget` characters. Never fails: why it couldn't search is the
 /// result, so the model can ask again.
 pub fn run(root: &Path, args: &Args, budget: usize) -> Found {
-    let refused = |text: String| Found { text, matches: 0, files: 0 };
+    let refused = |text: String| Found { text, matches: 0, files: 0, more: 0 };
     let (shown, start) = match &args.path {
         None => (".".to_string(), root.to_path_buf()),
         Some(asked) => match files::resolve(root, asked) {
@@ -329,7 +337,9 @@ pub fn run(root: &Path, args: &Args, budget: usize) -> Found {
     let mut room = budget;
     let mut left = MOST_MATCHES;
     let mut errors = Vec::new();
-    let mut full = false;
+    // Past the limits, the rest of the search is counted, not shown: the
+    // matching lines and the files they're in, or the files that match.
+    let (mut more, mut more_files) = (0, 0);
     for entry in walk {
         let entry = match entry {
             Ok(e) => e,
@@ -341,32 +351,44 @@ pub fn run(root: &Path, args: &Args, budget: usize) -> Found {
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
-        if room == 0 || left == 0 {
-            full = true;
-            break;
-        }
         let path = entry.path().strip_prefix(root).unwrap_or(entry.path()).to_string_lossy().replace('\\', "/");
-        let mut lines = Lines { text: String::new(), matches: 0, room: &mut room, left: &mut left, last: None, files_only: args.files_only };
+        let mut lines = Lines {
+            text: String::new(),
+            matches: 0,
+            unshown: 0,
+            room: &mut room,
+            left: &mut left,
+            last: None,
+            files_only: args.files_only,
+        };
         if let Err(e) = searcher.search_path(&matcher, entry.path(), &mut lines) {
             errors.push(format!("{}: {}", path, e));
             continue;
         }
-        if lines.matches == 0 {
+        let (shown, unshown, file) = (lines.matches, lines.unshown, lines.text);
+        if unshown > 0 {
+            more += unshown;
+            more_files += 1;
+        }
+        if shown == 0 {
             continue;
         }
-        files += 1;
-        matches += lines.matches;
         if args.files_only {
+            if room == 0 {
+                more += 1;
+                continue;
+            }
             room = room.saturating_sub(path.len() + 1);
             text.push_str(&format!("{}\n", path));
         } else {
-            text.push_str(&format!("{}\n{}\n", path, lines.text));
+            text.push_str(&format!("{}\n{}\n", path, file));
         }
+        files += 1;
+        matches += shown;
     }
-    full |= room == 0 || left == 0;
 
     let place = if shown == "." { "the project".to_string() } else { format!("`{}`", shown) };
-    if files == 0 {
+    if files == 0 && more == 0 {
         let mut text = format!("No matches for `{}` in {}.", args.pattern, place);
         if !args.fixed_strings && args.pattern.contains(['(', '[', '{', '\\', '*', '+', '?', '|']) {
             text.push_str(" The pattern is a regex; set `fixed_strings` to search for the text as it is.");
@@ -374,16 +396,21 @@ pub fn run(root: &Path, args: &Args, budget: usize) -> Found {
         if !errors.is_empty() {
             text.push_str(&format!(" Some files couldn't be read: {}.", errors.iter().take(3).cloned().collect::<Vec<_>>().join("; ")));
         }
-        return Found { text, matches: 0, files: 0 };
+        return Found { text, matches: 0, files: 0, more: 0 };
     }
     let mut text = text.trim_end().to_string();
     text.push('\n');
-    if full {
+    let narrow = "narrow it with a `path`, a `glob` or a more exact pattern";
+    if args.files_only && more > 0 {
+        let many = if more == 1 { "file matches" } else { "files match" };
+        text.push_str(&format!("\n… {} more {}, not shown: {}.\n", more, many, narrow));
+    } else if more > 0 {
+        let lines = if more == 1 { "line" } else { "lines" };
+        let in_files = if more_files == 1 { "1 file".to_string() } else { format!("{} files", more_files) };
         text.push_str(&format!(
-            "\nStopped at {} matching lines in {} files, as much as one search gives back: there may be more. \
-             Narrow it with a `path`, a `glob` or a more exact pattern, or set `files_with_matches` to see which \
-             files match.\n",
-            matches, files
+            "\n… {} more matching {} in {} not shown: {}, or set `files_with_matches` to list the files that \
+             match.\n",
+            more, lines, in_files, narrow
         ));
     }
     if !args.files_only {
@@ -392,7 +419,7 @@ pub fn run(root: &Path, args: &Args, budget: usize) -> Found {
             files::EXPLORE_TOOL
         ));
     }
-    Found { text, matches, files }
+    Found { text, matches, files, more }
 }
 
 #[cfg(test)]
@@ -575,14 +602,25 @@ mod tests {
         fs::write(dir.path().join("wide.js"), format!("hit {}\n", "x".repeat(5_000))).unwrap();
         fs::write(dir.path().join("blob.bin"), b"hit\0\x01\x02").unwrap();
         let found = search(dir.path(), r#"{"pattern": "hit"}"#);
-        assert_eq!(found.matches, MOST_MATCHES, "{}", found.text);
-        assert!(found.text.contains("Stopped at 200 matching lines"), "{}", found.text);
+        assert_eq!((found.matches, found.more), (MOST_MATCHES, 101), "{}", found.text);
+        // The rest is counted, the file cut short and the one not reached.
+        assert!(found.text.contains("… 101 more matching lines in 2 files not shown: narrow it"), "{}", found.text);
+        assert!(!found.text.contains("wide.js"), "{}", found.text);
         let found = search(dir.path(), r#"{"pattern": "hit", "path": "wide.js"}"#);
         assert!(found.text.contains("[line cut]") && found.text.len() < 1_000, "{}", found.text);
         assert_eq!(search(dir.path(), r#"{"pattern": "hit", "path": "blob.bin"}"#).files, 0);
         let found = search(dir.path(), r#"{"pattern": "hit", "max_count": 2, "path": "many.txt"}"#);
         assert_eq!(found.matches, 2, "{}", found.text);
         let found = run(dir.path(), &args(r#"{"pattern": "hit"}"#).unwrap(), 200);
-        assert!(found.text.contains("Stopped at") && found.matches < 30, "{}", found.text);
+        assert!(found.matches < 30 && found.matches + found.more == 301, "{}", found.text);
+        assert!(found.text.contains(&format!("… {} more matching lines", found.more)), "{}", found.text);
+        // Under the limits, nothing is said to be left out.
+        let found = search(dir.path(), r#"{"pattern": "hit 29\\b"}"#);
+        assert_eq!((found.matches, found.more), (1, 0), "{}", found.text);
+        assert!(!found.text.contains("more matching"), "{}", found.text);
+        // Files that match past the room are counted too.
+        let found = run(dir.path(), &args(r#"{"pattern": "hit", "files_with_matches": true}"#).unwrap(), 5);
+        assert_eq!((found.files, found.more), (1, 1), "{}", found.text);
+        assert!(found.text.contains("… 1 more file matches, not shown"), "{}", found.text);
     }
 }
