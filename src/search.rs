@@ -248,14 +248,10 @@ pub fn run(root: &Path, args: &Args, budget: usize) -> Found {
         if !start.exists() {
             return refused(format!("Error: there's no `{}` in the project folder.", shown));
         }
-        // A secret named by its path, or one inside it, stays shut.
-        let parts: Vec<&str> = shown.split('/').collect();
-        let secret = parts.iter().enumerate().any(|(i, name)| {
-            let is_dir = i + 1 < parts.len() || start.is_dir();
-            files::guard(name, is_dir) == Guard::Secret
-        });
-        if secret {
-            return refused(format!("Error: `{}` isn't searched: it may hold secrets, such as keys or passwords.", shown));
+        // A secret named by its path, one inside it, or one a link leads
+        // to, stays shut.
+        if files::is_secret(root, &shown, &start) {
+            return refused(format!("Error: `{}` isn't searched: {}.", shown, files::SECRET));
         }
     }
 
@@ -502,6 +498,13 @@ mod tests {
         for secret in [".env", ".git", ".git/config", "certs/server.pem"] {
             let found = search(dir.path(), &format!(r#"{{"pattern": "budget_for", "path": "{}"}}"#, secret));
             assert!(found.text.contains("may hold secrets"), "{}: {}", secret, found.text);
+        }
+        // So does one a link with an innocent name leads to.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join(".env"), dir.path().join("notes.txt")).unwrap();
+            let found = search(dir.path(), r#"{"pattern": "budget_for", "path": "notes.txt"}"#);
+            assert!(found.text.contains("may hold secrets") && !found.text.contains("hunter2"), "{}", found.text);
         }
         let found = search(dir.path(), r#"{"pattern": "budget_for", "path": "node_modules/dep"}"#);
         assert!(found.text.contains("node_modules/dep/index.js\n1:budget_for()"), "{}", found.text);

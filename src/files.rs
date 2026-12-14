@@ -527,6 +527,28 @@ pub fn resolve(root: &Path, asked: &str) -> Result<(String, PathBuf), &'static s
     Ok((path.to_string(), full))
 }
 
+/// Whether `path` of `root`, found at `full`, is a secret or inside one,
+/// by its own name or by where a link in it leads: never read or searched,
+/// however it's asked for.
+pub fn is_secret(root: &Path, path: &str, full: &Path) -> bool {
+    let is_dir = full.is_dir();
+    let named = |path: &str| {
+        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+        parts.iter().enumerate().any(|(i, name)| guard(name, i + 1 < parts.len() || is_dir) == Guard::Secret)
+    };
+    if named(path) {
+        return true;
+    }
+    let real_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    full.canonicalize()
+        .ok()
+        .and_then(|real| real.strip_prefix(&real_root).ok().map(|rest| rest.to_string_lossy().replace('\\', "/")))
+        .is_some_and(|rest| named(&rest))
+}
+
+/// Said of a path that `is_secret`, by the tools that refuse it.
+pub const SECRET: &str = "it may hold secrets, such as keys or passwords";
+
 /// `explore` with `paths`: each file's contents, numbered by line, as far as
 /// `budget` characters go, half of it at most for one file; a folder's
 /// files listed. Paths are relative to `root` and stay in it.
@@ -554,6 +576,10 @@ pub fn explore_walk(root: &Path, paths: &[String], budget: usize, seen: &mut See
             }
         };
         let path = path.as_str();
+        if is_secret(root, path, &full) {
+            text.push_str(&format!("\n`{}`: not read; {}\n", asked, SECRET));
+            continue;
+        }
         if is_binary(path) {
             text.push_str(&format!("\n`{}`: build output or debug symbols, not read\n", asked));
             continue;
@@ -2759,6 +2785,38 @@ mod tests {
         fs::write(dir.path().join("notes.md"), "hi").unwrap();
         assert!(!is_empty_folder(dir.path()));
         assert!(!is_empty_folder(&dir.path().join("missing")));
+    }
+
+    #[test]
+    fn explore_never_reads_a_secret_however_its_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: &str| {
+            let full = dir.path().join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, text).unwrap();
+        };
+        write(".env", "API_KEY=hunter2\n");
+        write(".env.example", "API_KEY=\n");
+        write("certs/server.pem", "-----BEGIN hunter2\n");
+        write(".git/config", "token = hunter2\n");
+        let asked: Vec<String> = [".env", "./.env:1-1", "certs/server.pem", ".git", ".git/config"]
+            .iter()
+            .map(|p| p.to_string())
+            .chain([dir.path().join(".env").to_string_lossy().into_owned()])
+            .collect();
+        let read = explore_files(dir.path(), &asked, DEFAULT_BUDGET);
+        assert!(!read.text.contains("hunter2"), "{}", read.text);
+        assert_eq!(read.text.matches(SECRET).count(), asked.len(), "{}", read.text);
+        // An example names the keys and holds none.
+        let read = explore_files(dir.path(), &[".env.example".to_string()], DEFAULT_BUDGET);
+        assert!(read.text.contains("API_KEY="), "{}", read.text);
+        // Nor is a secret read through a link with an innocent name.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join(".env"), dir.path().join("notes.txt")).unwrap();
+            let read = explore_files(dir.path(), &["notes.txt".to_string()], DEFAULT_BUDGET);
+            assert!(!read.text.contains("hunter2") && read.text.contains(SECRET), "{}", read.text);
+        }
     }
 
     #[test]
