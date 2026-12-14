@@ -116,6 +116,10 @@ def main(source, target):
                     y0 = upper if "u" in arms else cy
                     y1 = bottom if "d" in arms else cy
                     draw.line((cx, y0, cx, y1), fill=rgb, width=w)
+            elif symbol == "▎":
+                # The tip's bar: the cell's left quarter, edge to edge down,
+                # so the rows join into one bar.
+                draw.rectangle((left, upper, left + cell_w / 4, upper + cell_h + 0.5), fill=rgb)
             elif symbol in "─▀▄█":
                 # Block and rule characters fill their cell edge to edge.
                 if symbol == "─":

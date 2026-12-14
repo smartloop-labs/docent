@@ -9979,12 +9979,23 @@ mod tests {
         app.connections = Some((2, 0));
         app.account = Some(Some("you@example.com".into()));
         app.enabled_models = Some(vec!["sl-mini".into()]);
-        // Two of qtop's files as they are, for the reply's edits to show as diffs against.
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("src/lib")).unwrap();
-        std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+        app.credits = Some(CreditUsage {
+            percent_used: Some(24.0), used: None, limit: None, plan: "paid".into(), resets_at: None, requests: 0, tokens: 0,
+        });
+        // Two of qtop's files as they are, for the reply's edits to show as
+        // diffs against, in ~/src/qtop: the card shows the folder docent
+        // runs in. Run alone, so moving home and the working folder touches
+        // no other test.
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("src/qtop");
+        std::fs::create_dir_all(&dir).unwrap();
+        // SAFETY: the screenshot runs on its own (`cargo test screenshot -- --ignored`).
+        unsafe { std::env::set_var("HOME", home.path()) };
+        std::env::set_current_dir(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("src/lib")).unwrap();
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
         std::fs::write(
-            dir.path().join("src/lib/format.ts"),
+            dir.join("src/lib/format.ts"),
             "export function fmtUptime(seconds: number): string {\n  \
              const d = Math.floor(seconds / 86400);\n  \
              const h = Math.floor((seconds % 86400) / 3600);\n  \
@@ -9993,7 +10004,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
-            dir.path().join("tests/format.test.ts"),
+            dir.join("tests/format.test.ts"),
             "test('fmtUptime shows days when >= 1 day, hours/minutes otherwise', () => {\n  \
              assert.equal(fmtUptime(90061), '1d 1h');\n  \
              assert.equal(fmtUptime(3661), '1h 1m');\n});\n",
@@ -10014,7 +10025,7 @@ mod tests {
                    >>>>>>> REPLACE\n```\n\n\
                    `npm test` passes."
                 .into(),
-            root: Some(dir.path().to_path_buf()),
+            root: Some(dir.clone()),
             stats: Some(TurnStats { tokens: 412, elapsed: Duration::from_secs(9), cut_off: false }),
             ended: None,
             ..Default::default()
