@@ -204,13 +204,17 @@ pub fn project_brief(root: &Path, kind: &str) -> String {
          its files. For what they and your own knowledge don't tell, or may have out of date, such as a \
          library's current API or an error message, call the `web_search` tool, and `web_fetch` to read a page by its URL, not curl or wget. To read its code, \
          call the `{tool}` tool when you need it: with no arguments for an overview of the codebase (its files, \
-         manifests and README), or with the `paths` to read. When I ask for code \
+         manifests and README), or with the `paths` to read. An image is opened with `{image}` and a PDF read \
+         with `{pdf}`, not with `{tool}`; `{write}` makes a PDF. When I ask for code \
          or a change, answer with the code itself, not a description of it: change the project's files where the \
          request fits them, keeping what they already do unless I ask otherwise. Read only the parts of a large \
          file you need, by its lines, and change it with edit blocks quoting the lines you read.\n",
         kind,
         root.display(),
         tool = EXPLORE_TOOL,
+        image = crate::media::IMAGE_TOOL,
+        pdf = crate::media::PDF_READ_TOOL,
+        write = crate::media::PDF_WRITE_TOOL,
     );
     if let Some(git) = git_state(root) {
         text.push_str("\nIts git state:\n```\n");
@@ -327,7 +331,7 @@ fn explore_target(asked: &str) -> (&str, Option<(usize, usize)>) {
 
 /// `path` relative to `root`, when it's an absolute path inside it: as
 /// given, or with the folder's real path, links resolved.
-fn within(root: &Path, path: &str) -> Option<String> {
+pub(crate) fn within(root: &Path, path: &str) -> Option<String> {
     let path = Path::new(path);
     if !path.is_absolute() {
         return None;
@@ -379,7 +383,9 @@ pub fn explore_files(root: &Path, paths: &[String], budget: usize) -> Explored {
         }
         let content = match fs::read(&full) {
             Ok(bytes) if bytes.contains(&0) => {
-                text.push_str(&format!("\n`{}`: not text ({} bytes)\n", path, bytes.len()));
+                // An image or a PDF has a tool of its own.
+                let with = crate::media::tool_for(&full).map_or_else(String::new, |tool| format!("; read it with `{}`", tool));
+                text.push_str(&format!("\n`{}`: not text ({} bytes){}\n", path, bytes.len(), with));
                 continue;
             }
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),

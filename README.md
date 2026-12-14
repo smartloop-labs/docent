@@ -231,7 +231,15 @@ What happens on each prompt:
    files with their sizes, manifests and README), then for the files, or
    the lines of a large one, that the request concerns, and decides from
    them what to do. Reading only reads, inside the folder, so it's never
-   asked about. For what the code and the model's own knowledge don't
+   asked about. An image in the folder is opened with `open_image`, which
+   converts what the agent doesn't take as it is (a HEIC photo, WebP,
+   TIFF) to JPEG with the system's own tools (`sips` on macOS, ImageMagick
+   or libheif on Linux, Windows' codecs) and attaches it for the vision
+   model to read; dropping such a photo on the prompt converts it the same
+   way. A PDF's text is read by page with `read_pdf` (`pdftotext`, or
+   PDFKit on macOS), and `write_pdf` makes one from markdown or HTML,
+   printed by a browser already installed (Chrome, Edge, Chromium, Brave)
+   or `wkhtmltopdf`, `pandoc` or LibreOffice. For what the code and the model's own knowledge don't
    tell, or may have out of date, it calls `web_search`, which searches
    through Smartloop's hosted search and reads the top pages. Web search is
    on by default (signed out, the tool says so). That way it

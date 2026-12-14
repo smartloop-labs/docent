@@ -1404,7 +1404,23 @@ struct Tooling {
     stop: Option<String>,
     /// Asked once already to answer, after a reply with nothing in it.
     nudged: bool,
+    /// The overview was given, and no file read since: asked for again, it
+    /// isn't sent twice.
+    overview: bool,
+    /// `explore` calls running that read nothing: the overview again, or
+    /// arguments that name no path.
+    unread: u32,
+    /// Files the last reply's calls opened, an image or a PDF, to attach
+    /// to the turn with its next round.
+    attach: Vec<Attachment>,
 }
+
+/// `explore` calls running that read nothing before the rounds stop: a
+/// model that doesn't take what it's told goes on asking for ever.
+const UNREAD_CALLS: u32 = 3;
+
+/// What `explore` says to the overview asked for again.
+const OVERVIEW_AGAIN: &str = "You already have the overview: it's the result of your earlier `explore` call, above, and nothing has changed since. Don't ask for it again. Read the files the request concerns by their `paths`, as {\"paths\": [\"src/app.rs\"]}, or answer from what you have.";
 
 /// One tool call of a reply, as it runs.
 struct Call {
@@ -1449,6 +1465,30 @@ impl Tooling {
                     c.result = Some(result);
                     return c;
                 }
+                // An image or a PDF: opened, read or written at once too,
+                // in the folder and nowhere else.
+                if crate::media::is_tool(&call.name) {
+                    let started = Instant::now();
+                    let done = match self.sent.files_dir.clone().or_else(|| self.sent.cwd.clone()) {
+                        Some(root) => {
+                            let budget = if self.sent.budget == 0 { files::DEFAULT_BUDGET } else { self.sent.budget };
+                            crate::media::run(&call.name, &root, &call.arguments, budget)
+                        }
+                        None => crate::media::Done {
+                            result: "Error: there's no project folder to read.".to_string(),
+                            note: "No folder to read".to_string(),
+                            attach: None,
+                        },
+                    };
+                    let error = done.result.strip_prefix("Error: ").map(|e| e.lines().next().unwrap_or_default());
+                    crate::telemetry::tool_result(&call.name, error, started.elapsed());
+                    shown.push_str(&format!("\n\n{}\n", done.note));
+                    if let Some(path) = done.attach {
+                        self.attach.push(Attachment { label: String::new(), path });
+                    }
+                    c.result = Some(done.result);
+                    return c;
+                }
                 match bash_command(&call.name, &call.arguments) {
                     Ok((command, description)) => {
                         let note = description.map_or_else(String::new, |d| format!("# {}\n", d.replace('\n', " ")));
@@ -1470,20 +1510,32 @@ impl Tooling {
     }
 
     /// Run an `explore` call of `arguments` in the turn's folder: what goes
-    /// back to the agent, and a line for the reply on what it read.
+    /// back to the agent, and a line for the reply on what it read. The
+    /// overview is given once until a file is read; asked for again, or
+    /// with arguments that name no path, the agent is told so, and
+    /// `UNREAD_CALLS` of those running stop the rounds.
     fn explore(&mut self, arguments: &str) -> (String, String) {
         let Some(root) = self.sent.files_dir.clone().or_else(|| self.sent.cwd.clone()) else {
             return ("Error: there's no project folder to read.".to_string(), "No folder to read".to_string());
         };
-        let arguments: serde_json::Value = serde_json::from_str(arguments).unwrap_or_default();
-        let paths: Vec<String> = match &arguments["paths"] {
-            serde_json::Value::Array(list) => list.iter().filter_map(|p| p.as_str().map(str::to_string)).collect(),
-            serde_json::Value::String(one) => vec![one.clone()],
-            _ => Vec::new(),
+        let paths = match explore_paths(arguments) {
+            Ok(paths) => paths,
+            Err(why) => {
+                self.read_nothing();
+                return (why, "Asked to read with arguments that name no path".to_string());
+            }
         };
         if paths.is_empty() {
+            if self.overview {
+                self.read_nothing();
+                return (OVERVIEW_AGAIN.to_string(), "Asked for the overview again".to_string());
+            }
+            self.overview = true;
             return (files::explore_overview(&root), "Read the codebase's overview".to_string());
         }
+        // Later results push the overview out of the agent's window: after
+        // a read it may be asked for again.
+        (self.overview, self.unread) = (false, 0);
         let budget = if self.sent.budget == 0 { files::DEFAULT_BUDGET } else { self.sent.budget };
         let read = files::explore_files(&root, &paths, budget);
         for path in read.whole {
@@ -1494,6 +1546,19 @@ impl Tooling {
         let shown: Vec<&str> = paths.iter().map(|p| p.trim()).take(6).collect();
         let more = if paths.len() > 6 { format!(" and {} more", paths.len() - 6) } else { String::new() };
         (read.text, format!("Read {}{}", shown.join(", "), more))
+    }
+
+    /// An `explore` call read nothing: enough of them running, and the
+    /// agent isn't asked to go on.
+    fn read_nothing(&mut self) {
+        self.unread += 1;
+        if self.unread >= UNREAD_CALLS {
+            self.stop = Some(format!(
+                "The agent called `{}` {} times running without reading a file, so it isn't asked to go on",
+                files::EXPLORE_TOOL,
+                self.unread
+            ));
+        }
     }
 
     /// The call waiting to run `command`, not started yet.
@@ -1511,16 +1576,63 @@ impl Tooling {
     }
 }
 
+/// The paths an `explore` call's `arguments` name, none for the overview:
+/// under `paths`, or the `path`, `files` or `file` a model writes instead,
+/// as a list or one string (a list written as a string too). An error, for
+/// the agent, for arguments that name none though they hold something:
+/// read as the overview, a model that misnames the key is given it over
+/// and over and never learns why.
+fn explore_paths(arguments: &str) -> Result<Vec<String>, String> {
+    const KEYS: [&str; 4] = ["paths", "path", "files", "file"];
+    let usage = "give {\"paths\": [\"src/app.rs\"]} to read files, or {} for the overview. Nothing was read.";
+    // No arguments at all is how some servers send a call with none.
+    let arguments: serde_json::Value = match arguments.trim() {
+        "" => serde_json::Value::Null,
+        text => serde_json::from_str(text).map_err(|e| format!("Error: the arguments aren't valid JSON ({}); {}", e, usage))?,
+    };
+    let object = match &arguments {
+        serde_json::Value::Null => return Ok(Vec::new()),
+        serde_json::Value::Object(object) => object,
+        _ => return Err(format!("Error: the arguments aren't a JSON object; {}", usage)),
+    };
+    let Some((key, value)) = KEYS.iter().find_map(|k| object.get(*k).filter(|v| !v.is_null()).map(|v| (*k, v))) else {
+        let given: Vec<String> = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| format!("`{}`", k)).collect();
+        if given.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(format!("Error: `{}` takes only `paths`, not {}; {}", files::EXPLORE_TOOL, given.join(", "), usage));
+    };
+    let listed = |list: &[serde_json::Value]| -> Result<Vec<String>, String> {
+        list.iter()
+            .map(|p| p.as_str().map(|p| p.trim().to_string()).ok_or_else(|| format!("Error: `{}` holds something that isn't a path; {}", key, usage)))
+            .filter(|p| p.as_ref().map_or(true, |p| !p.is_empty()))
+            .collect()
+    };
+    match value {
+        serde_json::Value::Array(list) => listed(list),
+        serde_json::Value::String(one) => match serde_json::from_str::<serde_json::Value>(one) {
+            // A list written as a string: `"[\"src/app.rs\"]"`.
+            Ok(serde_json::Value::Array(list)) => listed(&list),
+            _ if one.trim().is_empty() => Ok(Vec::new()),
+            _ => Ok(vec![one.trim().to_string()]),
+        },
+        _ => Err(format!("Error: `{}` isn't a list of paths; {}", key, usage)),
+    }
+}
+
 /// The command a `bash` call runs, and what it says the command does; an
 /// error, for the agent, for a call of another tool or with no command.
 fn bash_command(name: &str, arguments: &str) -> Result<(String, Option<String>), String> {
     // `bash` by habit, on Windows too, runs as the tool offered there.
     if name != chat::TOOL_NAME && name != "bash" {
         return Err(format!(
-            "Error: there's no tool named `{}` to run here; the tools run here are `{}` and `{}`.",
+            "Error: there's no tool named `{}` to run here; the tools run here are `{}`, `{}`, `{}`, `{}` and `{}`.",
             name,
             chat::TOOL_NAME,
-            files::EXPLORE_TOOL
+            files::EXPLORE_TOOL,
+            crate::media::IMAGE_TOOL,
+            crate::media::PDF_READ_TOOL,
+            crate::media::PDF_WRITE_TOOL
         ));
     }
     let arguments: serde_json::Value = serde_json::from_str(arguments)
@@ -3203,8 +3315,10 @@ impl App {
             }));
         }
         let (sent, rounds) = (tooling.sent.clone(), tooling.rounds.clone());
+        // What the calls opened goes up with the round, and stays attached.
+        let opened = std::mem::take(&mut tooling.attach);
         self.tooling = Some(tooling);
-        self.start_turn(project, sent, Vec::new(), rounds);
+        self.start_turn(project, sent, opened, rounds);
     }
 
     fn stop_turn(&mut self) {
@@ -4548,12 +4662,27 @@ impl App {
             }
             Some(paths) => {
                 for path in paths {
+                    // A photo as a phone keeps it, or another image the
+                    // agent doesn't take: made a JPEG with what the system
+                    // has, and attached as that.
+                    let path = if crate::media::is_convertible_image(&path) {
+                        match crate::media::to_jpeg(&path) {
+                            Ok((jpeg, _)) => jpeg,
+                            Err(why) => {
+                                let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+                                self.entries.push(Entry::Error(format!("Can't attach {}: it {}", name, why)));
+                                continue;
+                            }
+                        }
+                    } else {
+                        path
+                    };
                     if !is_image(&path) && !is_document(&path) {
                         let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
                         let why = if is_archive(&path) {
                             "to import it as a project, drop it on an empty prompt".to_string()
                         } else {
-                            "only PNG and JPEG images, and PDF, Word, PowerPoint, Excel, CSV, text, HTML and JSON documents".to_string()
+                            "only images, and PDF, Word, PowerPoint, Excel, CSV, text, HTML and JSON documents".to_string()
                         };
                         self.entries.push(Entry::Error(format!("Can't attach {}: {}", name, why)));
                         continue;
@@ -8642,6 +8771,84 @@ mod tests {
         assert!(app.turn.is_some(), "the next round was sent");
         let rounds = &app.tooling.as_ref().unwrap().rounds;
         assert!(rounds.last().unwrap()["content"].as_str().is_some_and(|r| r.contains("no working folder")), "{:?}", rounds);
+    }
+
+    #[test]
+    fn explore_reads_the_paths_a_model_names_its_own_way_and_says_so_of_none() {
+        let paths = |arguments: &str| explore_paths(arguments).unwrap();
+        // The overview: no arguments, however a server writes that.
+        for none in ["", "{}", "null", r#"{"paths": []}"#, r#"{"paths": null}"#, r#"{"paths": ""}"#] {
+            assert!(paths(none).is_empty(), "{}", none);
+        }
+        assert_eq!(paths(r#"{"paths": ["src/main.rs", " README.md "]}"#), ["src/main.rs", "README.md"]);
+        // One path as a string, a list written as one, and the key by
+        // another name.
+        assert_eq!(paths(r#"{"paths": "src/main.rs"}"#), ["src/main.rs"]);
+        assert_eq!(paths(r#"{"paths": "[\"src/main.rs\", \"src/lib.rs\"]"}"#), ["src/main.rs", "src/lib.rs"]);
+        assert_eq!(paths(r#"{"path": "jade.sh"}"#), ["jade.sh"]);
+        assert_eq!(paths(r#"{"files": ["jade.sh"]}"#), ["jade.sh"]);
+        assert_eq!(paths(r#"{"file": "jade.sh:1-40"}"#), ["jade.sh:1-40"]);
+        // Arguments that hold something but name no path aren't the
+        // overview: the agent is told what to give.
+        let error = explore_paths(r#"{"query": "where is main"}"#).unwrap_err();
+        assert!(error.starts_with("Error: `explore` takes only `paths`, not `query`"), "{}", error);
+        assert!(error.contains(r#"{"paths": ["src/app.rs"]}"#), "{}", error);
+        assert!(explore_paths(r#"{"paths": ["#).unwrap_err().starts_with("Error: the arguments aren't valid JSON"));
+        assert!(explore_paths(r#"{"paths": 3}"#).unwrap_err().starts_with("Error: `paths` isn't a list of paths"));
+        assert!(explore_paths(r#"["src/main.rs"]"#).unwrap_err().starts_with("Error: the arguments aren't a JSON object"));
+    }
+
+    #[test]
+    fn an_image_a_call_opens_is_attached_with_the_next_round() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("shot.png"), b"png").unwrap();
+        let sent = Sent { message: "what's in shot.png".into(), files_dir: Some(dir.path().to_path_buf()), ..Default::default() };
+        let mut tooling = Tooling { sent, ..Default::default() };
+        let call = |id: &str, name: &str, arguments: &str| chat::ToolCall { id: id.into(), name: name.into(), arguments: arguments.into() };
+        let calls = vec![call("call_1", "open_image", r#"{"path": "shot.png"}"#), call("call_2", "read_pdf", r#"{"path": "gone.pdf"}"#)];
+        let (commands, shown) = tooling.called("", calls);
+        // Done at once, with nothing to ask about or run.
+        assert!(commands.is_empty());
+        assert!(shown.contains("\n\nOpened shot.png\n") && shown.contains("\n\nCouldn't read gone.pdf\n"), "{}", shown);
+        assert!(tooling.calls[0].result.as_deref().unwrap().contains("attached to this message as an image"));
+        assert!(tooling.calls[1].result.as_deref().unwrap().starts_with("Error: `gone.pdf`: no such file"));
+        let attached: Vec<&std::path::Path> = tooling.attach.iter().map(|a| a.path.as_path()).collect();
+        assert_eq!(attached, [dir.path().join("shot.png")]);
+        // A tool that isn't one of them is told which are.
+        let (_, _) = tooling.called("", vec![call("call_3", "view", "{}")]);
+        assert!(tooling.calls[0].result.as_deref().unwrap().contains("`open_image`, `read_pdf` and `write_pdf`"));
+    }
+
+    #[test]
+    fn the_overview_is_given_once_and_asking_on_for_it_stops_the_rounds() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
+        std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").unwrap();
+        let sent = Sent { message: "fix it".into(), files_dir: Some(dir.path().to_path_buf()), ..Default::default() };
+        let mut tooling = Tooling { sent, ..Default::default() };
+
+        let (result, note) = tooling.explore("{}");
+        assert!(result.starts_with("A Rust project at"), "{}", result);
+        assert_eq!(note, "Read the codebase's overview");
+        // Again: not the overview twice, and it's told to read by paths.
+        let (result, note) = tooling.explore("");
+        assert!(result.starts_with("You already have the overview"), "{}", result);
+        assert_eq!(note, "Asked for the overview again");
+        assert!(tooling.stop.is_none());
+        // A file read between: the overview may be had again, in full.
+        let (result, _) = tooling.explore(r#"{"path": "main.rs"}"#);
+        assert!(result.contains("    1:fn main() {}"), "{}", result);
+        assert!(tooling.explore("{}").0.starts_with("A Rust project at"));
+
+        // Going on asking, or with arguments that name no path: stopped.
+        assert!(tooling.explore("{}").0.starts_with("You already have"));
+        let (result, note) = tooling.explore(r#"{"query": "main"}"#);
+        assert!(result.starts_with("Error: `explore` takes only `paths`"), "{}", result);
+        assert_eq!(note, "Asked to read with arguments that name no path");
+        assert!(tooling.stop.is_none());
+        tooling.explore("{}");
+        let why = tooling.stop.as_deref().unwrap();
+        assert!(why.contains("called `explore` 3 times running without reading a file"), "{}", why);
     }
 
     #[test]
