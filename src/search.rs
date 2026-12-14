@@ -318,6 +318,10 @@ pub fn run(root: &Path, args: &Args, budget: usize) -> Found {
         .before_context(if args.files_only { 0 } else { args.before })
         .after_context(if args.files_only { 0 } else { args.after })
         .binary_detection(BinaryDetection::quit(0))
+        // Files as they are, as `explore` reads them: not a UTF-16 file
+        // decoded by its byte order mark, which `explore` can't read, nor
+        // a UTF-8 one's mark taken off line 1.
+        .bom_sniffing(false)
         .max_matches(if args.files_only { Some(1) } else { args.max_count })
         .build();
 
@@ -541,6 +545,26 @@ mod tests {
         assert_eq!(found.text, "No matches for `nothing_like_this` in `src`.");
         let found = search(dir.path(), r#"{"pattern": "nothing+like"}"#);
         assert!(found.text.contains("The pattern is a regex"), "{}", found.text);
+    }
+
+    #[test]
+    fn a_match_is_the_line_explore_shows_by_that_number() {
+        let dir = tempfile::tempdir().unwrap();
+        // Windows line ends, and a byte that isn't UTF-8 ahead of a match.
+        fs::write(dir.path().join("crlf.txt"), b"first\r\nbad \xff byte\r\nneedle here\r\nlast\r\n").unwrap();
+        for (pattern, number) in [("byte", 2), ("needle", 3)] {
+            let found = search(dir.path(), &format!(r#"{{"pattern": "{}"}}"#, pattern));
+            let row = found.text.lines().nth(1).unwrap();
+            let (n, line) = row.split_once(':').unwrap();
+            assert_eq!(n, number.to_string(), "{}", found.text);
+            let read = files::explore_files(dir.path(), &[format!("crlf.txt:{}-{}", n, n)], files::DEFAULT_BUDGET);
+            assert!(read.text.contains(&crate::lookup::numbered(number, line)), "{:?} in {}", line, read.text);
+        }
+        // UTF-16, which `explore` won't read as text, isn't searched either.
+        let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain("needle\n".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        fs::write(dir.path().join("wide.txt"), utf16).unwrap();
+        let found = search(dir.path(), r#"{"pattern": "needle"}"#);
+        assert!(!found.text.contains("wide.txt"), "{}", found.text);
     }
 
     #[test]
