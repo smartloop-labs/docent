@@ -230,6 +230,26 @@ pub fn session_started(id: &str) {
     }
 }
 
+/// What docent is doing now: an `agent_state` event with `state` (`working`,
+/// `blocked`, `idle` or `error`), what it's about in `reason` (`approval`,
+/// `tool:bash`, `streaming`, …), and the tool when there is one. Monitors
+/// such as hivemon take it as docent's own word on its state, so it's sent
+/// on every change and repeated while the state holds.
+pub fn agent_state(state: &'static str, reason: &str, tool: Option<&str>) {
+    if let Some(telemetry) = TELEMETRY.get() {
+        telemetry.agent_state(state, reason, tool);
+    }
+}
+
+/// Docent is exiting: a `session_end` event, sent before `shutdown`, with
+/// why (`quit` or `panic`). A session that another replaces in the same
+/// process ends too, as `switch`.
+pub fn session_end(reason: &'static str) {
+    if let Some(telemetry) = TELEMETRY.get() {
+        telemetry.session_end(reason);
+    }
+}
+
 impl Telemetry {
     /// Exporters as `config` and the `OTEL_*` variables say.
     pub fn new(config: &Config) -> Result<Telemetry, String> {
@@ -459,10 +479,27 @@ impl Telemetry {
     }
 
     pub fn session_started(&self, id: &str) {
+        // The session before it, in the same process, is over.
+        let before = self.session.lock().map(|s| s.clone()).unwrap_or_default();
+        if !before.is_empty() && before != id {
+            self.session_end("switch");
+        }
         if let Ok(mut session) = self.session.lock() {
             *session = id.to_string();
         }
         self.sessions.add(1, &self.attributes([]));
+    }
+
+    pub fn agent_state(&self, state: &'static str, reason: &str, tool: Option<&str>) {
+        let mut attributes = vec![("state", state.into()), ("reason", reason.to_string().into())];
+        if let Some(tool) = tool {
+            attributes.push(("tool_name", tool.to_string().into()));
+        }
+        self.event("agent_state", attributes);
+    }
+
+    pub fn session_end(&self, reason: &'static str) {
+        self.event("session_end", vec![("reason", reason.into())]);
     }
 
     /// Export what's left and stop, on a thread of its own: the exporter's
@@ -688,6 +725,46 @@ pub(crate) mod tests {
         assert_eq!(resource["service.name"], "docent");
         assert_eq!(resource["service.version"], env!("CARGO_PKG_VERSION"));
         assert!(resource.contains_key("process.pid"));
+    }
+
+    #[test]
+    fn the_agent_state_and_session_end_are_events() {
+        let collector = Collector::start();
+        let telemetry = collector.telemetry(collector.config());
+        telemetry.session_started("cli-5");
+
+        telemetry.agent_state("blocked", "approval", Some("bash"));
+        telemetry.agent_state("idle", "turn_done", None);
+        telemetry.session_end("quit");
+        telemetry.shutdown(Duration::from_secs(5));
+
+        let events = collector.events();
+        assert_eq!(events.len(), 3, "{events:?}");
+        let (body, attributes) = &events[0];
+        assert_eq!(body, "docent.agent_state");
+        assert_eq!(attributes["event.name"], "agent_state");
+        assert_eq!(attributes["session.id"], "cli-5");
+        assert_eq!((&attributes["state"], &attributes["reason"]), (&"blocked".into(), &"approval".into()));
+        assert_eq!(attributes["tool_name"], "bash");
+        assert_eq!(events[1].1["state"], "idle");
+        assert!(!events[1].1.contains_key("tool_name"));
+        assert_eq!(events[2].0, "docent.session_end");
+        assert_eq!(events[2].1["reason"], "quit");
+    }
+
+    #[test]
+    fn a_new_session_ends_the_one_before() {
+        let collector = Collector::start();
+        let telemetry = collector.telemetry(collector.config());
+        telemetry.session_started("cli-6");
+        telemetry.session_started("cli-6");
+        telemetry.session_started("cli-7");
+        telemetry.shutdown(Duration::from_secs(5));
+
+        let events = collector.events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].0, "docent.session_end");
+        assert_eq!((&events[0].1["session.id"], &events[0].1["reason"]), (&"cli-6".into(), &"switch".into()));
     }
 
     #[test]
