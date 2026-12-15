@@ -158,6 +158,9 @@ pub struct Found {
     /// Matching lines past the search's limits, not shown: files, when
     /// only the files that match are asked for.
     pub more: usize,
+    /// Why it couldn't search, as a word for telemetry: `outside`,
+    /// `missing`, `secret`, `invalid_regex`, `invalid_glob`, `invalid_type`.
+    pub refused: Option<&'static str>,
 }
 
 /// The lines one file matched, as they're gathered, and what's left of the
@@ -236,22 +239,22 @@ impl Sink for Lines<'_> {
 /// `budget` characters. Never fails: why it couldn't search is the
 /// result, so the model can ask again.
 pub fn run(root: &Path, args: &Args, budget: usize) -> Found {
-    let refused = |text: String| Found { text, matches: 0, files: 0, more: 0 };
+    let refused = |kind: &'static str, text: String| Found { text, matches: 0, files: 0, more: 0, refused: Some(kind) };
     let (shown, start) = match &args.path {
         None => (".".to_string(), root.to_path_buf()),
         Some(asked) => match files::resolve(root, asked) {
             Ok((path, full)) => (path, full),
-            Err(why) => return refused(format!("Error: `{}` isn't searched; {}.", asked, why)),
+            Err(why) => return refused("outside", format!("Error: `{}` isn't searched; {}.", asked, why)),
         },
     };
     if args.path.is_some() {
         if !start.exists() {
-            return refused(format!("Error: there's no `{}` in the project folder.", shown));
+            return refused("missing", format!("Error: there's no `{}` in the project folder.", shown));
         }
         // A secret named by its path, one inside it, or one a link leads
         // to, stays shut.
         if files::is_secret(root, &shown, &start) {
-            return refused(format!("Error: `{}` isn't searched: {}.", shown, files::SECRET));
+            return refused("secret", format!("Error: `{}` isn't searched: {}.", shown, files::SECRET));
         }
     }
 
@@ -266,23 +269,26 @@ pub fn run(root: &Path, args: &Args, budget: usize) -> Found {
     let matcher = match matcher {
         Ok(m) => m,
         Err(e) => {
-            return refused(format!(
-                "Error: `{}` isn't a valid regex ({}). Escape characters such as `(` and `[` with `\\`, or set \
-                 `fixed_strings` to search for the text as it is.",
-                args.pattern, e
-            ));
+            return refused(
+                "invalid_regex",
+                format!(
+                    "Error: `{}` isn't a valid regex ({}). Escape characters such as `(` and `[` with `\\`, or set \
+                     `fixed_strings` to search for the text as it is.",
+                    args.pattern, e
+                ),
+            );
         }
     };
 
     let mut overrides = OverrideBuilder::new(root);
     for glob in &args.globs {
         if let Err(e) = overrides.add(glob) {
-            return refused(format!("Error: `{}` isn't a valid glob ({}).", glob, e));
+            return refused("invalid_glob", format!("Error: `{}` isn't a valid glob ({}).", glob, e));
         }
     }
     let overrides = match overrides.build() {
         Ok(o) => o,
-        Err(e) => return refused(format!("Error: the globs aren't valid ({}).", e)),
+        Err(e) => return refused("invalid_glob", format!("Error: the globs aren't valid ({}).", e)),
     };
     let mut types = TypesBuilder::new();
     types.add_defaults();
@@ -291,7 +297,7 @@ pub fn run(root: &Path, args: &Args, budget: usize) -> Found {
     }
     let types = match types.build() {
         Ok(t) => t,
-        Err(e) => return refused(format!("Error: {}; give one of ripgrep's types, such as `rust`, `py` or `ts`.", e)),
+        Err(e) => return refused("invalid_type", format!("Error: {}; give one of ripgrep's types, such as `rust`, `py` or `ts`.", e)),
     };
 
     // Noise is searched when a glob names it; never a secret, nor a
@@ -392,7 +398,7 @@ pub fn run(root: &Path, args: &Args, budget: usize) -> Found {
         if !errors.is_empty() {
             text.push_str(&format!(" Some files couldn't be read: {}.", errors.iter().take(3).cloned().collect::<Vec<_>>().join("; ")));
         }
-        return Found { text, matches: 0, files: 0, more: 0 };
+        return Found { text, matches: 0, files: 0, more: 0, refused: None };
     }
     let mut text = text.trim_end().to_string();
     text.push('\n');
@@ -415,7 +421,7 @@ pub fn run(root: &Path, args: &Args, budget: usize) -> Found {
             files::EXPLORE_TOOL
         ));
     }
-    Found { text, matches, files, more }
+    Found { text, matches, files, more, refused: None }
 }
 
 #[cfg(test)]
@@ -498,6 +504,7 @@ mod tests {
         for secret in [".env", ".git", ".git/config", "certs/server.pem"] {
             let found = search(dir.path(), &format!(r#"{{"pattern": "budget_for", "path": "{}"}}"#, secret));
             assert!(found.text.contains("may hold secrets"), "{}: {}", secret, found.text);
+            assert_eq!(found.refused, Some("secret"));
         }
         // So does one a link with an innocent name leads to.
         #[cfg(unix)]
@@ -522,9 +529,11 @@ mod tests {
         for outside in ["../", "/etc", "src/../../x"] {
             let found = search(dir.path(), &format!(r#"{{"pattern": "root", "path": "{}"}}"#, outside));
             assert!(found.text.contains("isn't searched; give a path relative"), "{}: {}", outside, found.text);
+            assert_eq!(found.refused, Some("outside"));
         }
         let found = search(dir.path(), r#"{"pattern": "x", "path": "nope"}"#);
         assert!(found.text.contains("there's no `nope`"), "{}", found.text);
+        assert_eq!(found.refused, Some("missing"));
         // The folder's full path, as the prompt shows it, is inside it.
         let full = dir.path().join("src").to_string_lossy().into_owned();
         let found = search(dir.path(), &serde_json::json!({"pattern": "budget_for", "path": full}).to_string());
@@ -571,8 +580,11 @@ mod tests {
         let dir = project();
         let found = search(dir.path(), r#"{"pattern": "budget_for(Some"}"#);
         assert!(found.text.contains("isn't a valid regex") && found.text.contains("fixed_strings"), "{}", found.text);
+        assert_eq!(found.refused, Some("invalid_regex"));
         let found = search(dir.path(), r#"{"pattern": "nothing_like_this", "path": "src"}"#);
         assert_eq!(found.text, "No matches for `nothing_like_this` in `src`.");
+        // Finding nothing isn't a refusal.
+        assert_eq!(found.refused, None);
         let found = search(dir.path(), r#"{"pattern": "nothing+like"}"#);
         assert!(found.text.contains("The pattern is a regex"), "{}", found.text);
     }
