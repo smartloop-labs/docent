@@ -320,14 +320,30 @@ pub struct Explored {
 }
 
 /// What a turn's `explore` calls have read so far, as a walk of a tree
-/// keeps the nodes it has been to: a file's lines, or a folder's listing,
-/// are given once, and asked for again the agent is pointed at what it
-/// hasn't read. A file changed since is new again.
+/// keeps the nodes it has been to, and how often: a file's lines, or a
+/// folder's listing, are given once, and asked for again the agent is
+/// pointed at what it hasn't read. They're given a second time, and no
+/// more, when another call has read something since: the first result may
+/// be out of a small model's window by then. A file changed since is new
+/// again.
 #[derive(Default)]
 pub struct Seen {
-    /// By relative path, a folder's ending in `/`: a hash of what was
-    /// there, and the lines given, both ends kept.
-    read: std::collections::HashMap<String, (u64, Vec<(usize, usize)>)>,
+    /// By relative path, a folder's ending in `/`.
+    read: std::collections::HashMap<String, Visit>,
+    /// The calls so far that read something.
+    calls: u64,
+}
+
+/// One file or folder of the walk.
+struct Visit {
+    /// A hash of what was there.
+    hash: u64,
+    /// The lines given, both ends kept, sorted.
+    spans: Vec<(usize, usize)>,
+    /// The call that last gave any of it, counted as `Seen::calls` is.
+    at: u64,
+    /// Given a second time already.
+    again: bool,
 }
 
 impl Seen {
@@ -335,12 +351,12 @@ impl Seen {
     /// it's still as `hash` saw it; `None` once they all were. A span of no
     /// lines counts as given when the file was read at all.
     fn unread(&self, path: &str, hash: u64, first: usize, last: usize) -> Option<usize> {
-        let Some((_, spans)) = self.read.get(path).filter(|(was, _)| *was == hash) else {
+        let Some(visit) = self.read.get(path).filter(|v| v.hash == hash) else {
             return Some(first);
         };
         let mut next = first;
         // Sorted by where they start, each span moves `next` past its end.
-        for &(from, to) in spans {
+        for &(from, to) in &visit.spans {
             if from > next {
                 break;
             }
@@ -349,15 +365,30 @@ impl Seen {
         (next <= last).then_some(next)
     }
 
+    /// Whether `path`, read already, is given once more: not asked for
+    /// straight after it was given, and not a third time.
+    fn once_more(&mut self, path: &str) -> bool {
+        let calls = self.calls;
+        match self.read.get_mut(path) {
+            Some(visit) if !visit.again && visit.at < calls => {
+                visit.again = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// `path`, as `hash` sees it, had its lines `first` to `last` given.
     fn add(&mut self, path: &str, hash: u64, first: usize, last: usize) {
-        let entry = self.read.entry(path.to_string()).or_insert((hash, Vec::new()));
-        if entry.0 != hash {
-            *entry = (hash, Vec::new());
+        let at = self.calls + 1;
+        let visit = self.read.entry(path.to_string()).or_insert(Visit { hash, spans: Vec::new(), at, again: false });
+        if visit.hash != hash {
+            *visit = Visit { hash, spans: Vec::new(), at, again: false };
         }
+        visit.at = at;
         if first <= last {
-            entry.1.push((first, last));
-            entry.1.sort();
+            visit.spans.push((first, last));
+            visit.spans.sort();
         }
     }
 }
@@ -438,7 +469,7 @@ pub fn explore_walk(root: &Path, paths: &[String], budget: usize, seen: &mut See
         if full.is_dir() {
             let (inside, more) = project_files(root, path);
             let (key, hash) = (format!("{}/", path), hash_of(inside.join("\n").as_bytes()));
-            if seen.unread(&key, hash, 1, 0).is_none() {
+            if seen.unread(&key, hash, 1, 0).is_none() && !seen.once_more(&key) {
                 again += 1;
                 text.push_str(&format!("\n`{}/`: already listed, above, and nothing in it has been added or removed since; not sent again\n", path));
                 continue;
@@ -469,7 +500,7 @@ pub fn explore_walk(root: &Path, paths: &[String], budget: usize, seen: &mut See
         let (first, last) = lines.map_or((1, all.len()), |(a, b)| (a, b.min(all.len())));
         // Been here already, and the file is as it was: on to what's left.
         let hash = hash_of(content.as_bytes());
-        if seen.unread(path, hash, first, last).is_none() {
+        if seen.unread(path, hash, first, last).is_none() && !seen.once_more(path) {
             again += 1;
             let which = if first == 1 && last >= all.len() { String::new() } else { format!(" lines {}-{}", first, last) };
             let rest = match seen.unread(path, hash, 1, all.len()) {
@@ -518,6 +549,9 @@ pub fn explore_walk(root: &Path, paths: &[String], budget: usize, seen: &mut See
         text = format!("No paths given; call `{}` with none for the overview, or with `paths` to read files.", EXPLORE_TOOL);
     } else {
         text.push_str(&format!("\n{}\n", lookup::NUMBERS_NOTE));
+    }
+    if new > 0 {
+        seen.calls += 1;
     }
     if new == 0 && again > 0 {
         text.push_str(&format!("\nNothing new was read. Don't ask for these again: call `{}` for files or lines you haven't read, or answer from what you have.\n", EXPLORE_TOOL));

@@ -1410,8 +1410,9 @@ struct Tooling {
     /// `explore` calls running that read nothing new: the overview again,
     /// arguments that name no path, or lines all read already.
     unread: u32,
-    /// What the turn's reads have given so far: a file's lines are sent
-    /// once, as a walk of a tree goes to each node once.
+    /// What the turn's reads have given so far, as a walk of a tree keeps
+    /// the nodes it has been to: a file's lines are sent once, and once
+    /// more at most after other reads.
     seen: files::Seen,
     /// Files the last reply's calls opened, an image or a PDF, to attach
     /// to the turn with its next round.
@@ -1538,9 +1539,9 @@ impl Tooling {
             return (files::explore_overview(&root), "Read the codebase's overview".to_string());
         }
         let budget = if self.sent.budget == 0 { files::DEFAULT_BUDGET } else { self.sent.budget };
-        // The turn's reads are a walk: lines given once aren't given
-        // again while their file is as it was, so a model can't go round
-        // the same ones for ever.
+        // The turn's reads are a walk: lines given aren't given again
+        // straight after, nor a third time, while their file is as it
+        // was, so a model can't go round the same ones for ever.
         let read = files::explore_walk(&root, &paths, budget, &mut self.seen);
         let shown: Vec<&str> = paths.iter().map(|p| p.trim()).take(6).collect();
         let more = if paths.len() > 6 { format!(" and {} more", paths.len() - 6) } else { String::new() };
@@ -8887,18 +8888,25 @@ mod tests {
         tooling.explore(r#"{"paths": ["guidelines.md:41-50"]}"#);
         assert_eq!(tooling.unread, 0);
         assert!(tooling.explore(r#"{"paths": ["guidelines.md:10-45"]}"#).0.contains("lines 10-45: already read"));
-        // Lines past them are read, and with the rest the file is all read.
+        // Lines past them are read, and with the rest the file is all
+        // read. A file read calls ago is given once more: it may be out of
+        // the model's window.
         let (result, _) = tooling.explore(r#"{"paths": ["reviews.json", "guidelines.md:45-60"]}"#);
-        assert!(result.contains("   60:rule 60") && result.contains("`reviews.json`: already read"), "{}", result);
+        assert!(result.contains("   60:rule 60") && result.contains("    1:[]"), "{}", result);
         assert!(tooling.explore(r#"{"paths": ["guidelines.md"]}"#).0.contains("you have the whole file"));
         // A file changed since is new.
         std::fs::write(dir.path().join("reviews.json"), "[1]\n").unwrap();
-        assert!(tooling.explore(both).0.contains("    1:[1]"));
+        let (result, _) = tooling.explore(both);
+        assert!(result.contains("    1:[1]") && result.contains("`guidelines.md` lines 1-40: already read"), "{}", result);
         assert_eq!(tooling.unread, 0);
+        // The lines read calls ago, once more, and never a third time.
+        let (result, _) = tooling.explore(both);
+        assert!(result.contains("    1:rule 1\n") && result.contains("`reviews.json`: already read"), "{}", result);
 
         // Going on asking for what was read: stopped. So is a file that
         // isn't there, asked for over and over.
-        tooling.explore(both);
+        assert!(tooling.explore(both).0.contains("    1:[1]"));
+        assert!(tooling.explore(both).0.contains("Nothing new was read."));
         let (_, note) = tooling.explore(r#"{"paths": ["nope.md"]}"#);
         assert_eq!(note, "Couldn't read nope.md");
         assert!(tooling.stop.is_none());
