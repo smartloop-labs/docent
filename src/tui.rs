@@ -54,6 +54,9 @@ use crate::{ModelRow, apidocs, docent, files, framework, lsp, mcp, prerun, skill
 const TICK: Duration = Duration::from_millis(100);
 /// How often the welcome card's agent state is re-read.
 const AGENT_EVERY: Duration = Duration::from_secs(3);
+/// How often an unchanged `agent_state` is sent again, so a monitor can
+/// tell a long wait from a docent that's gone.
+const STATE_REPEAT: Duration = Duration::from_secs(15);
 /// The most lines the prompt grows to before it scrolls.
 const PROMPT_LINES: u16 = 6;
 /// Lines one wheel notch scrolls, and one page key.
@@ -98,6 +101,7 @@ pub fn run(client: &Client, prompt: Option<String>, project: Option<String>, ses
         if enhanced {
             let _ = crossterm::execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
         }
+        crate::telemetry::session_end("panic");
         crate::telemetry::shutdown();
         hook(info);
     }));
@@ -121,6 +125,7 @@ pub fn run(client: &Client, prompt: Option<String>, project: Option<String>, ses
     runtime.shutdown_background();
     // Herdr first: telemetry may wait on a slow collector.
     crate::herdr::release();
+    crate::telemetry::session_end("quit");
     crate::telemetry::shutdown();
     // An agent this session started goes with it, unless another session
     // still uses it.
@@ -1329,6 +1334,35 @@ enum Phase {
 }
 
 
+/// What docent is doing, as the `agent_state` telemetry event reports it:
+/// `working`, `blocked`, `idle` or `error`, what it's about, and the tool
+/// when there is one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Activity {
+    state: &'static str,
+    reason: String,
+    tool: Option<&'static str>,
+}
+
+impl Activity {
+    fn new(state: &'static str, reason: impl Into<String>) -> Activity {
+        Activity { state, reason: reason.into(), tool: None }
+    }
+}
+
+/// How the user's last prompt ended, for the idle state's reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// No prompt sent yet.
+    Ready,
+    /// Its replies and commands are done.
+    Done,
+    /// The user stopped its reply or command.
+    Interrupted,
+    /// Its reply failed. The user has to send it again.
+    Failed,
+}
+
 struct Turn {
     started: Instant,
     task: tokio::task::JoinHandle<()>,
@@ -1938,6 +1972,16 @@ struct App {
     pre_run: Option<usize>,
     /// Lookups started, for their ids.
     pre_runs: usize,
+    /// The latest `chat.status` step of the turn streaming, for the
+    /// `agent_state` reason.
+    step: Option<String>,
+    /// How the user's last prompt ended.
+    outcome: Outcome,
+    /// The last `agent_state` sent, and when.
+    reported: Option<(Activity, Instant)>,
+    /// A session has begun: until then `agent_state` would go out with no
+    /// `session.id`, and a monitor would file it under a session of none.
+    begun: bool,
     /// Libraries the pre-run skill found no installed package of, said
     /// once a session.
     not_installed: Vec<prerun::Dep>,
@@ -2048,6 +2092,10 @@ impl App {
             look_up: false,
             pre_run: None,
             pre_runs: 0,
+            step: None,
+            outcome: Outcome::Ready,
+            reported: None,
+            begun: false,
             not_installed: Vec::new(),
             reference: None,
             failures: Vec::new(),
@@ -2079,6 +2127,7 @@ impl App {
             self.settle();
             self.send_queued();
             crate::herdr::state(self.herdr_state());
+            self.report_activity();
             terminal
                 .draw(|frame| self.draw(frame))
                 .map_err(|e| format!("Failed to draw: {}", e))?;
@@ -2126,6 +2175,62 @@ impl App {
         } else {
             crate::herdr::State::Idle
         }
+    }
+
+    /// What docent is doing, in more detail than Herdr's state: what it
+    /// waits on the user for, which part of a turn it's in, and how the
+    /// last prompt ended once it's idle.
+    fn activity(&self) -> Activity {
+        if self.ask.is_some() {
+            return Activity { tool: Some("bash"), ..Activity::new("blocked", "approval") };
+        }
+        if !self.passwords.is_empty() {
+            return Activity::new("blocked", "password");
+        }
+        if let Some(turn) = &self.turn {
+            return match self.step.as_deref() {
+                _ if turn.tokens > 0 => Activity::new("working", "streaming"),
+                Some(step) if step != "streaming" => Activity::new("working", format!("server:{step}")),
+                _ => Activity::new("working", "thinking"),
+            };
+        }
+        if self.check.is_some() {
+            return Activity::new("working", "check");
+        }
+        if self.foreground_job() {
+            // A reply's command, or one the user ran with `!`.
+            return if self.commands.is_some() || self.tooling.is_some() {
+                Activity { tool: Some("bash"), ..Activity::new("working", "tool:bash") }
+            } else {
+                Activity::new("working", "command")
+            };
+        }
+        if self.pre_run.is_some() {
+            return Activity::new("working", "lookup");
+        }
+        if !self.idle() || self.task.is_some() {
+            return Activity::new("working", "busy");
+        }
+        match self.outcome {
+            Outcome::Ready => Activity::new("idle", "ready"),
+            Outcome::Done => Activity::new("idle", "turn_done"),
+            Outcome::Interrupted => Activity::new("idle", "interrupted"),
+            Outcome::Failed => Activity::new("error", "turn_failed"),
+        }
+    }
+
+    /// Send the `agent_state` event when what docent is doing changed, and
+    /// again every `STATE_REPEAT` while it hasn't.
+    fn report_activity(&mut self) {
+        if !self.begun {
+            return;
+        }
+        let now = self.activity();
+        if self.reported.as_ref().is_some_and(|(last, at)| *last == now && at.elapsed() < STATE_REPEAT) {
+            return;
+        }
+        crate::telemetry::agent_state(now.state, &now.reason, now.tool);
+        self.reported = Some((now, Instant::now()));
     }
 
     // ----- background work -------------------------------------------------
@@ -2470,6 +2575,7 @@ impl App {
     /// Stream the turn `sent`, with `files` uploaded first and the tool
     /// `rounds` so far after its message, into a new reply.
     fn start_turn(&mut self, project: String, sent: Sent, files: Vec<Attachment>, rounds: Vec<serde_json::Value>) {
+        self.step = None;
         self.entries.push(Entry::Reply(Reply { root: sent.files_dir.clone(), whole: sent.whole.clone(), ..Default::default() }));
         let entry = self.entries.len() - 1;
         self.scroll_back = 0;
@@ -2497,7 +2603,7 @@ impl App {
             };
             let mut ids = sent.attachments.clone();
             for file in files {
-                on(ChatEvent::Status { step: "upload".to_string(), message: format!("Uploading {}", file.name()) });
+                on(ChatEvent::Status { step: "upload".to_string(), message: format!("Uploading {}", file.name()), done: false });
                 let client = client.clone();
                 let uploaded = tokio::task::spawn_blocking(move || crate::upload_asset(&client, &file.path)).await;
                 match uploaded {
@@ -3351,6 +3457,9 @@ impl App {
     }
 
     fn stop_turn(&mut self) {
+        if self.turn.is_some() || self.pre_run.is_some() {
+            self.outcome = Outcome::Interrupted;
+        }
         self.commands = None;
         self.tooling = None;
         self.task = None;
@@ -3537,6 +3646,7 @@ impl App {
                             // Failed, the task didn't finish: it ends on
                             // the error, as a stopped one does.
                             self.task = None;
+                            self.outcome = Outcome::Failed;
                         }
                     }
                 }
@@ -3696,9 +3806,14 @@ impl App {
 
     /// `self.session` is under way in the current project. A session counts
     /// only once it has one, as setup may still replace the startup id.
-    fn session_began(&self) {
+    fn session_began(&mut self) {
         crate::telemetry::session_started(&self.session);
         crate::herdr::session(&self.session);
+        // The new session's first event says what docent is doing, and
+        // how the last session's prompt ended isn't part of it.
+        self.reported = None;
+        self.outcome = Outcome::Ready;
+        self.begun = true;
     }
 
     /// Chat in `chosen`, the project found for the folder the chat opened
@@ -3898,6 +4013,16 @@ impl App {
             }
             return;
         }
+        // A step the server has finished is no longer what it's on.
+        if let ChatEvent::Status { step, done, .. } = &event
+            && self.turn.is_some()
+        {
+            if !done {
+                self.step = Some(step.clone());
+            } else if self.step.as_ref() == Some(step) {
+                self.step = None;
+            }
+        }
         let Some(turn) = self.turn.as_mut() else { return };
         let Some(Entry::Reply(reply)) = self.entries.get_mut(turn.entry) else { return };
         match event {
@@ -3935,7 +4060,7 @@ impl App {
             ChatEvent::Citations(list) => {
                 reply.citations = chat::references(&list, self.project.as_ref().map(|(id, _)| id.as_str()));
             }
-            ChatEvent::Status { step, message } => {
+            ChatEvent::Status { step, message, .. } => {
                 if step == "model"
                     && let Some(name) = chat::selected_model(&message)
                 {
@@ -4575,6 +4700,7 @@ impl App {
                 // Stopped partway, the task didn't finish: no line ends it,
                 // as when its reply is stopped.
                 self.task = None;
+                self.outcome = Outcome::Interrupted;
                 self.entries.push(Entry::Notice(format!("Stopped: {}", one_line(&stopped))));
                 self.scroll_back = 0;
             }
@@ -4948,6 +5074,7 @@ impl App {
         self.look_up = true;
         self.reference = None;
         self.task = Some(summary::TaskRecord::new(&input));
+        self.outcome = Outcome::Done;
         self.task_started = Instant::now();
         self.task_tokens = 0;
         self.send_turn(input, message, files, making);
@@ -8171,6 +8298,102 @@ mod tests {
         assert_eq!(app.herdr_state(), State::Idle);
     }
 
+    #[test]
+    fn the_activity_says_what_a_blocked_or_working_docent_is_on() {
+        let mut app = app();
+        assert_eq!(app.activity(), Activity::new("idle", "ready"));
+
+        app.ask = Some((std::path::PathBuf::from("."), vec!["ls".into()]));
+        assert_eq!(app.activity(), Activity { tool: Some("bash"), ..Activity::new("blocked", "approval") });
+        app.ask = None;
+
+        let (reply, _answer) = std::sync::mpsc::channel();
+        app.apply(AppEvent::Password(crate::askpass::Ask { prompt: "Password:".into(), reply }));
+        assert_eq!(app.activity(), Activity::new("blocked", "password"));
+        app.passwords.clear();
+
+        let (_, _report) = app.shell_entry("cargo test".into(), false);
+        assert_eq!(app.activity(), Activity::new("working", "command"));
+        app.jobs.clear();
+        app.entries.clear();
+    }
+
+    #[test]
+    fn the_activity_follows_a_turn_from_thinking_to_how_it_ended() {
+        let mut app = app();
+        app.phase = Phase::Ready;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let start = |app: &mut App| {
+            app.entries.push(Entry::Reply(Reply::default()));
+            app.step = None;
+            app.turn = Some(Turn {
+                started: Instant::now(),
+                task: runtime.spawn(async {}),
+                entry: app.entries.len() - 1,
+                tokens: 0,
+                activity: None,
+                files_dir: None,
+                whole: Vec::new(),
+                calls: Vec::new(),
+            });
+        };
+        start(&mut app);
+        assert_eq!(app.activity(), Activity::new("working", "thinking"));
+        app.apply(AppEvent::Chat(ChatEvent::Status { step: "index".into(), message: "Indexing".into(), done: false }));
+        assert_eq!(app.activity(), Activity::new("working", "server:index"));
+        // done, the server's on to the next part, if only waiting on the model
+        app.apply(AppEvent::Chat(ChatEvent::Status { step: "index".into(), message: "Documents indexed".into(), done: true }));
+        assert_eq!(app.activity(), Activity::new("working", "thinking"));
+        app.apply(AppEvent::Chat(ChatEvent::Status { step: "tools".into(), message: "Searching".into(), done: false }));
+        assert_eq!(app.activity(), Activity::new("working", "server:tools"));
+        // another step's end doesn't end this one
+        app.apply(AppEvent::Chat(ChatEvent::Status { step: "index".into(), message: "Documents indexed".into(), done: true }));
+        assert_eq!(app.activity(), Activity::new("working", "server:tools"));
+        app.apply(AppEvent::Chat(ChatEvent::Status { step: "streaming".into(), message: "Generating".into(), done: false }));
+        assert_eq!(app.activity(), Activity::new("working", "thinking"));
+        app.apply(AppEvent::Chat(ChatEvent::Content("Hi".into())));
+        assert_eq!(app.activity(), Activity::new("working", "streaming"));
+
+        app.outcome = Outcome::Done;
+        app.apply(AppEvent::TurnDone(Err("Connection refused".into())));
+        assert_eq!(app.activity(), Activity::new("error", "turn_failed"));
+
+        start(&mut app);
+        app.stop_turn();
+        assert_eq!(app.activity(), Activity::new("idle", "interrupted"));
+    }
+
+    #[test]
+    fn a_new_session_starts_ready_whatever_the_last_one_ended_on() {
+        let mut app = app();
+        app.outcome = Outcome::Failed;
+        assert_eq!(app.activity(), Activity::new("error", "turn_failed"));
+        app.session_began();
+        assert_eq!(app.activity(), Activity::new("idle", "ready"));
+    }
+
+    #[test]
+    fn the_activity_is_reported_on_change_and_not_again_until_the_repeat() {
+        let mut app = app();
+        // nothing before the session begins, as it'd have no session.id
+        app.report_activity();
+        assert!(app.reported.is_none());
+        app.session_began();
+        app.report_activity();
+        let first = app.reported.clone().unwrap();
+        app.report_activity();
+        // unchanged and recent: not sent again
+        assert_eq!(app.reported.as_ref().unwrap().1, first.1);
+        app.ask = Some((std::path::PathBuf::from("."), vec!["ls".into()]));
+        app.report_activity();
+        assert_eq!(app.reported.as_ref().unwrap().0.reason, "approval");
+        // unchanged past the repeat: sent again
+        app.reported.as_mut().unwrap().1 = Instant::now() - STATE_REPEAT;
+        let before = app.reported.as_ref().unwrap().1;
+        app.report_activity();
+        assert!(app.reported.as_ref().unwrap().1 > before);
+    }
+
     /// A run's report with nobody listening.
     fn report() -> Report {
         let (tx, _) = unbounded_channel();
@@ -8195,26 +8418,26 @@ mod tests {
             whole: Vec::new(),
             calls: Vec::new(),
         });
-        app.chat_event(ChatEvent::Status { step: "index".into(), message: "Reading Testamento ejemplo.pdf".into() });
+        app.chat_event(ChatEvent::Status { step: "index".into(), message: "Reading Testamento ejemplo.pdf".into(), done: false });
 
         // The turn waits on the folder's index, and says so.
         let shown = screen(&app, 80, 24);
         assert!(shown.contains("Reading Testamento ejemplo.pdf…"), "{}", shown);
         let home = std::env::var("HOME").unwrap();
-        app.chat_event(ChatEvent::Status { step: "index".into(), message: format!("Checking documents in {}/src", home) });
+        app.chat_event(ChatEvent::Status { step: "index".into(), message: format!("Checking documents in {}/src", home), done: false });
         let shown = screen(&app, 80, 24);
         assert!(shown.contains("Checking documents in ~/src…"), "{}", shown);
 
         // Past indexing, the turn's row follows the agent.
-        app.chat_event(ChatEvent::Status { step: "explore".into(), message: "Searching documents".into() });
+        app.chat_event(ChatEvent::Status { step: "explore".into(), message: "Searching documents".into(), done: false });
         let shown = screen(&app, 80, 24);
         assert!(shown.contains("Searching documents…"), "{}", shown);
         assert!(!shown.contains("Indexing documents…"), "{}", shown);
 
         // The answer being written says which model writes it, not the
         // agent's "Generating response".
-        app.chat_event(ChatEvent::Status { step: "model".into(), message: "Selected minimax-m3 for the response".into() });
-        app.chat_event(ChatEvent::Status { step: "streaming".into(), message: "Generating response...".into() });
+        app.chat_event(ChatEvent::Status { step: "model".into(), message: "Selected minimax-m3 for the response".into(), done: false });
+        app.chat_event(ChatEvent::Status { step: "streaming".into(), message: "Generating response...".into(), done: false });
         let shown = screen(&app, 80, 24);
         assert!(shown.contains("Generating with minimax-m3…"), "{}", shown);
         assert!(!shown.contains("Generating response"), "{}", shown);
