@@ -1407,20 +1407,30 @@ struct Tooling {
     /// The overview was given, and no file read since: asked for again, it
     /// isn't sent twice.
     overview: bool,
-    /// `explore` calls running that read nothing: the overview again, or
-    /// arguments that name no path.
+    /// `explore` calls running that read nothing new: the overview again,
+    /// arguments that name no path, or a read just made, made again.
     unread: u32,
+    /// The last reads made, each by its paths and a hash of what it gave:
+    /// the same again, with the files as they were, isn't sent twice.
+    reads: Vec<(Vec<String>, u64)>,
     /// Files the last reply's calls opened, an image or a PDF, to attach
     /// to the turn with its next round.
     attach: Vec<Attachment>,
 }
 
-/// `explore` calls running that read nothing before the rounds stop: a
-/// model that doesn't take what it's told goes on asking for ever.
+/// `explore` calls running that read nothing new before the rounds stop:
+/// a model that doesn't take what it's told goes on asking for ever.
 const UNREAD_CALLS: u32 = 3;
+
+/// Reads remembered, to tell one made again. Not all of a turn's: an older
+/// result may be out of the agent's window by now, and is given again.
+const RECENT_READS: usize = 4;
 
 /// What `explore` says to the overview asked for again.
 const OVERVIEW_AGAIN: &str = "You already have the overview: it's the result of your earlier `explore` call, above, and nothing has changed since. Don't ask for it again. Read the files the request concerns by their `paths`, as {\"paths\": [\"src/app.rs\"]}, or answer from what you have.";
+
+/// What `explore` says to a read just made, asked for again.
+const READ_AGAIN: &str = "You already read exactly this: it's the result of your earlier `explore` call, above, and the files haven't changed since. Don't read it again. Read other files or other lines, as {\"paths\": [\"src/app.rs:120-200\"]}, or answer from what you have.";
 
 /// One tool call of a reply, as it runs.
 struct Call {
@@ -1511,9 +1521,10 @@ impl Tooling {
 
     /// Run an `explore` call of `arguments` in the turn's folder: what goes
     /// back to the agent, and a line for the reply on what it read. The
-    /// overview is given once until a file is read; asked for again, or
-    /// with arguments that name no path, the agent is told so, and
-    /// `UNREAD_CALLS` of those running stop the rounds.
+    /// overview is given once until a file is read; asked for again, with
+    /// arguments that name no path, or for a read it just made of files
+    /// that haven't changed, the agent is told so, and `UNREAD_CALLS` of
+    /// those running stop the rounds.
     fn explore(&mut self, arguments: &str) -> (String, String) {
         let Some(root) = self.sent.files_dir.clone().or_else(|| self.sent.cwd.clone()) else {
             return ("Error: there's no project folder to read.".to_string(), "No folder to read".to_string());
@@ -1533,28 +1544,46 @@ impl Tooling {
             self.overview = true;
             return (files::explore_overview(&root), "Read the codebase's overview".to_string());
         }
+        let budget = if self.sent.budget == 0 { files::DEFAULT_BUDGET } else { self.sent.budget };
+        let read = files::explore_files(&root, &paths, budget);
+        let shown: Vec<&str> = paths.iter().map(|p| p.trim()).take(6).collect();
+        let more = if paths.len() > 6 { format!(" and {} more", paths.len() - 6) } else { String::new() };
+        // The same paths as a read just made, and the same result: a model
+        // that makes it again would go on making it, round after round. A
+        // file changed since reads anew.
+        let key: Vec<String> = paths.iter().map(|p| p.trim().trim_start_matches("./").to_string()).collect();
+        let made = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            read.text.hash(&mut hasher);
+            (key, hasher.finish())
+        };
+        if self.reads.contains(&made) {
+            self.read_nothing();
+            return (READ_AGAIN.to_string(), format!("Asked to read {}{} again", shown.join(", "), more));
+        }
+        self.reads.push(made);
+        if self.reads.len() > RECENT_READS {
+            self.reads.remove(0);
+        }
         // Later results push the overview out of the agent's window: after
         // a read it may be asked for again.
         (self.overview, self.unread) = (false, 0);
-        let budget = if self.sent.budget == 0 { files::DEFAULT_BUDGET } else { self.sent.budget };
-        let read = files::explore_files(&root, &paths, budget);
         for path in read.whole {
             if !self.sent.whole.contains(&path) {
                 self.sent.whole.push(path);
             }
         }
-        let shown: Vec<&str> = paths.iter().map(|p| p.trim()).take(6).collect();
-        let more = if paths.len() > 6 { format!(" and {} more", paths.len() - 6) } else { String::new() };
         (read.text, format!("Read {}{}", shown.join(", "), more))
     }
 
-    /// An `explore` call read nothing: enough of them running, and the
+    /// An `explore` call read nothing new: enough of them running, and the
     /// agent isn't asked to go on.
     fn read_nothing(&mut self) {
         self.unread += 1;
         if self.unread >= UNREAD_CALLS {
             self.stop = Some(format!(
-                "The agent called `{}` {} times running without reading a file, so it isn't asked to go on",
+                "The agent called `{}` {} times running without reading anything new, so it isn't asked to go on",
                 files::EXPLORE_TOOL,
                 self.unread
             ));
@@ -8848,7 +8877,38 @@ mod tests {
         assert!(tooling.stop.is_none());
         tooling.explore("{}");
         let why = tooling.stop.as_deref().unwrap();
-        assert!(why.contains("called `explore` 3 times running without reading a file"), "{}", why);
+        assert!(why.contains("called `explore` 3 times running without reading anything new"), "{}", why);
+    }
+
+    #[test]
+    fn a_read_made_again_isnt_sent_twice_and_going_on_stops_the_rounds() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("reviews.json"), "[]\n").unwrap();
+        std::fs::write(dir.path().join("guidelines.md"), "# Guidelines\n").unwrap();
+        let sent = Sent { message: "summarise".into(), files_dir: Some(dir.path().to_path_buf()), ..Default::default() };
+        let mut tooling = Tooling { sent, ..Default::default() };
+        let both = r#"{"paths": ["reviews.json", "guidelines.md:1-40"]}"#;
+
+        let (result, note) = tooling.explore(both);
+        assert!(result.contains("    1:# Guidelines"), "{}", result);
+        assert_eq!(note, "Read reviews.json, guidelines.md:1-40");
+        // The same again, however the paths are written: told it has it.
+        let (result, note) = tooling.explore(r#"{"paths": ["./reviews.json", " guidelines.md:1-40"]}"#);
+        assert!(result.starts_with("You already read exactly this"), "{}", result);
+        assert_eq!(note, "Asked to read ./reviews.json, guidelines.md:1-40 again");
+        // Other lines, or a file changed since, are read.
+        assert!(tooling.explore(r#"{"paths": ["guidelines.md"]}"#).0.contains("    1:# Guidelines"));
+        std::fs::write(dir.path().join("reviews.json"), "[1]\n").unwrap();
+        assert!(tooling.explore(both).0.contains("    1:[1]"));
+        assert_eq!(tooling.unread, 0);
+
+        // Going on asking for it: stopped.
+        tooling.explore(both);
+        tooling.explore(both);
+        assert!(tooling.stop.is_none());
+        tooling.explore(both);
+        let why = tooling.stop.as_deref().unwrap();
+        assert!(why.contains("called `explore` 3 times running without reading anything new"), "{}", why);
     }
 
     #[test]
