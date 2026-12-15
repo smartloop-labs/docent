@@ -313,6 +313,91 @@ pub fn explore_overview(root: &Path) -> String {
 pub struct Explored {
     pub text: String,
     pub whole: Vec<String>,
+    /// Files and folders of the call read now, not on an earlier one.
+    pub new: usize,
+    /// Those left out as read already.
+    pub again: usize,
+}
+
+/// What a turn's `explore` calls have read so far, as a walk of a tree
+/// keeps the nodes it has been to, and how often: a file's lines, or a
+/// folder's listing, are given once, and asked for again the agent is
+/// pointed at what it hasn't read. They're given a second time, and no
+/// more, when another call has read something since: the first result may
+/// be out of a small model's window by then. A file changed since is new
+/// again.
+#[derive(Default)]
+pub struct Seen {
+    /// By relative path, a folder's ending in `/`.
+    read: std::collections::HashMap<String, Visit>,
+    /// The calls so far that read something.
+    calls: u64,
+}
+
+/// One file or folder of the walk.
+struct Visit {
+    /// A hash of what was there.
+    hash: u64,
+    /// The lines given, both ends kept, sorted.
+    spans: Vec<(usize, usize)>,
+    /// The call that last gave any of it, counted as `Seen::calls` is.
+    at: u64,
+    /// Given a second time already.
+    again: bool,
+}
+
+impl Seen {
+    /// The first of `path`'s lines `first` to `last` not given yet, when
+    /// it's still as `hash` saw it; `None` once they all were. A span of no
+    /// lines counts as given when the file was read at all.
+    fn unread(&self, path: &str, hash: u64, first: usize, last: usize) -> Option<usize> {
+        let Some(visit) = self.read.get(path).filter(|v| v.hash == hash) else {
+            return Some(first);
+        };
+        let mut next = first;
+        // Sorted by where they start, each span moves `next` past its end.
+        for &(from, to) in &visit.spans {
+            if from > next {
+                break;
+            }
+            next = next.max(to + 1);
+        }
+        (next <= last).then_some(next)
+    }
+
+    /// Whether `path`, read already, is given once more: not asked for
+    /// straight after it was given, and not a third time.
+    fn once_more(&mut self, path: &str) -> bool {
+        let calls = self.calls;
+        match self.read.get_mut(path) {
+            Some(visit) if !visit.again && visit.at < calls => {
+                visit.again = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `path`, as `hash` sees it, had its lines `first` to `last` given.
+    fn add(&mut self, path: &str, hash: u64, first: usize, last: usize) {
+        let at = self.calls + 1;
+        let visit = self.read.entry(path.to_string()).or_insert(Visit { hash, spans: Vec::new(), at, again: false });
+        if visit.hash != hash {
+            *visit = Visit { hash, spans: Vec::new(), at, again: false };
+        }
+        visit.at = at;
+        if first <= last {
+            visit.spans.push((first, last));
+            visit.spans.sort();
+        }
+    }
+}
+
+fn hash_of(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// `path`, or `path:START-END`, as the agent asks for it: the relative path
@@ -344,7 +429,16 @@ pub(crate) fn within(root: &Path, path: &str) -> Option<String> {
 /// `explore` with `paths`: each file's contents, numbered by line, as far as
 /// `budget` characters go, half of it at most for one file; a folder's
 /// files listed. Paths are relative to `root` and stay in it.
+#[cfg(test)]
 pub fn explore_files(root: &Path, paths: &[String], budget: usize) -> Explored {
+    explore_walk(root, paths, budget, &mut Seen::default())
+}
+
+/// `explore_files`, as one step of a turn's walk of the project: what
+/// `seen` holds as read already isn't given again, and what's read is
+/// added to it.
+pub fn explore_walk(root: &Path, paths: &[String], budget: usize, seen: &mut Seen) -> Explored {
+    let (mut new, mut again) = (0, 0);
     let each = (budget / 2).max(EXCERPT_MIN);
     let mut room = budget;
     let (mut text, mut whole) = (String::new(), Vec::new());
@@ -374,6 +468,14 @@ pub fn explore_files(root: &Path, paths: &[String], budget: usize) -> Explored {
         }
         if full.is_dir() {
             let (inside, more) = project_files(root, path);
+            let (key, hash) = (format!("{}/", path), hash_of(inside.join("\n").as_bytes()));
+            if seen.unread(&key, hash, 1, 0).is_none() && !seen.once_more(&key) {
+                again += 1;
+                text.push_str(&format!("\n`{}/`: already listed, above, and nothing in it has been added or removed since; not sent again\n", path));
+                continue;
+            }
+            seen.add(&key, hash, 1, 0);
+            new += 1;
             let count = if more { format!("over {}", inside.len()) } else { inside.len().to_string() };
             text.push_str(&format!("\n`{}/` holds {} files:\n", path, count));
             for p in inside.iter().take(LISTED) {
@@ -394,12 +496,27 @@ pub fn explore_files(root: &Path, paths: &[String], budget: usize) -> Explored {
                 continue;
             }
         };
+        let all: Vec<&str> = content.lines().collect();
+        let (first, last) = lines.map_or((1, all.len()), |(a, b)| (a, b.min(all.len())));
+        // Been here already, and the file is as it was: on to what's left.
+        let hash = hash_of(content.as_bytes());
+        if seen.unread(path, hash, first, last).is_none() && !seen.once_more(path) {
+            again += 1;
+            let which = if first == 1 && last >= all.len() { String::new() } else { format!(" lines {}-{}", first, last) };
+            let rest = match seen.unread(path, hash, 1, all.len()) {
+                Some(next) => format!("; lines you haven't read start at `{}:{}-…`", path, next),
+                None => "; you have the whole file".to_string(),
+            };
+            text.push_str(&format!(
+                "\n`{}`{}: already read, above, and not changed since; not sent again{}\n",
+                path, which, rest
+            ));
+            continue;
+        }
         if room < EXCERPT_MIN {
             text.push_str(&format!("\n`{}`: not read, as this call read as much as fits; ask for it again\n", asked));
             continue;
         }
-        let all: Vec<&str> = content.lines().collect();
-        let (first, last) = lines.map_or((1, all.len()), |(a, b)| (a, b.min(all.len())));
         let limit = each.min(room);
         let mut body = String::new();
         let mut shown_to = first.saturating_sub(1);
@@ -412,6 +529,8 @@ pub fn explore_files(root: &Path, paths: &[String], budget: usize) -> Explored {
             shown_to = i + 1;
         }
         room = room.saturating_sub(body.len());
+        seen.add(path, hash, first, shown_to);
+        new += 1;
         let complete = first == 1 && shown_to >= all.len();
         let note = if complete {
             whole.push(path.to_string());
@@ -431,7 +550,13 @@ pub fn explore_files(root: &Path, paths: &[String], budget: usize) -> Explored {
     } else {
         text.push_str(&format!("\n{}\n", lookup::NUMBERS_NOTE));
     }
-    Explored { text: text.trim_start().to_string(), whole }
+    if new > 0 {
+        seen.calls += 1;
+    }
+    if new == 0 && again > 0 {
+        text.push_str(&format!("\nNothing new was read. Don't ask for these again: call `{}` for files or lines you haven't read, or answer from what you have.\n", EXPLORE_TOOL));
+    }
+    Explored { text: text.trim_start().to_string(), whole, new, again }
 }
 
 /// The folder's git branch, remotes and changed files, as `git status

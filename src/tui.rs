@@ -1442,11 +1442,12 @@ struct Tooling {
     /// isn't sent twice.
     overview: bool,
     /// `explore` calls running that read nothing new: the overview again,
-    /// arguments that name no path, or a read just made, made again.
+    /// arguments that name no path, or lines all read already.
     unread: u32,
-    /// The last reads made, each by its paths and a hash of what it gave:
-    /// the same again, with the files as they were, isn't sent twice.
-    reads: Vec<(Vec<String>, u64)>,
+    /// What the turn's reads have given so far, as a walk of a tree keeps
+    /// the nodes it has been to: a file's lines are sent once, and once
+    /// more at most after other reads.
+    seen: files::Seen,
     /// Files the last reply's calls opened, an image or a PDF, to attach
     /// to the turn with its next round.
     attach: Vec<Attachment>,
@@ -1456,15 +1457,8 @@ struct Tooling {
 /// a model that doesn't take what it's told goes on asking for ever.
 const UNREAD_CALLS: u32 = 3;
 
-/// Reads remembered, to tell one made again. Not all of a turn's: an older
-/// result may be out of the agent's window by now, and is given again.
-const RECENT_READS: usize = 4;
-
 /// What `explore` says to the overview asked for again.
 const OVERVIEW_AGAIN: &str = "You already have the overview: it's the result of your earlier `explore` call, above, and nothing has changed since. Don't ask for it again. Read the files the request concerns by their `paths`, as {\"paths\": [\"src/app.rs\"]}, or answer from what you have.";
-
-/// What `explore` says to a read just made, asked for again.
-const READ_AGAIN: &str = "You already read exactly this: it's the result of your earlier `explore` call, above, and the files haven't changed since. Don't read it again. Read other files or other lines, as {\"paths\": [\"src/app.rs:120-200\"]}, or answer from what you have.";
 
 /// One tool call of a reply, as it runs.
 struct Call {
@@ -1556,9 +1550,9 @@ impl Tooling {
     /// Run an `explore` call of `arguments` in the turn's folder: what goes
     /// back to the agent, and a line for the reply on what it read. The
     /// overview is given once until a file is read; asked for again, with
-    /// arguments that name no path, or for a read it just made of files
-    /// that haven't changed, the agent is told so, and `UNREAD_CALLS` of
-    /// those running stop the rounds.
+    /// arguments that name no path, or for nothing but lines it has read
+    /// already of files that haven't changed, the agent is told so, and
+    /// `UNREAD_CALLS` of those running stop the rounds.
     fn explore(&mut self, arguments: &str) -> (String, String) {
         let Some(root) = self.sent.files_dir.clone().or_else(|| self.sent.cwd.clone()) else {
             return ("Error: there's no project folder to read.".to_string(), "No folder to read".to_string());
@@ -1579,26 +1573,16 @@ impl Tooling {
             return (files::explore_overview(&root), "Read the codebase's overview".to_string());
         }
         let budget = if self.sent.budget == 0 { files::DEFAULT_BUDGET } else { self.sent.budget };
-        let read = files::explore_files(&root, &paths, budget);
+        // The turn's reads are a walk: lines given aren't given again
+        // straight after, nor a third time, while their file is as it
+        // was, so a model can't go round the same ones for ever.
+        let read = files::explore_walk(&root, &paths, budget, &mut self.seen);
         let shown: Vec<&str> = paths.iter().map(|p| p.trim()).take(6).collect();
         let more = if paths.len() > 6 { format!(" and {} more", paths.len() - 6) } else { String::new() };
-        // The same paths as a read just made, and the same result: a model
-        // that makes it again would go on making it, round after round. A
-        // file changed since reads anew.
-        let key: Vec<String> = paths.iter().map(|p| p.trim().trim_start_matches("./").to_string()).collect();
-        let made = {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            read.text.hash(&mut hasher);
-            (key, hasher.finish())
-        };
-        if self.reads.contains(&made) {
+        if read.new == 0 {
             self.read_nothing();
-            return (READ_AGAIN.to_string(), format!("Asked to read {}{} again", shown.join(", "), more));
-        }
-        self.reads.push(made);
-        if self.reads.len() > RECENT_READS {
-            self.reads.remove(0);
+            let note = if read.again > 0 { "Asked to read {} again" } else { "Couldn't read {}" };
+            return (read.text, note.replace("{}", &format!("{}{}", shown.join(", "), more)));
         }
         // Later results push the overview out of the agent's window: after
         // a read it may be asked for again.
@@ -9104,30 +9088,50 @@ mod tests {
     }
 
     #[test]
-    fn a_read_made_again_isnt_sent_twice_and_going_on_stops_the_rounds() {
+    fn a_turns_reads_walk_the_project_and_lines_read_arent_sent_twice() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("reviews.json"), "[]\n").unwrap();
-        std::fs::write(dir.path().join("guidelines.md"), "# Guidelines\n").unwrap();
+        let lines: String = (1..=60).map(|n| format!("rule {}\n", n)).collect();
+        std::fs::write(dir.path().join("guidelines.md"), &lines).unwrap();
         let sent = Sent { message: "summarise".into(), files_dir: Some(dir.path().to_path_buf()), ..Default::default() };
         let mut tooling = Tooling { sent, ..Default::default() };
         let both = r#"{"paths": ["reviews.json", "guidelines.md:1-40"]}"#;
 
         let (result, note) = tooling.explore(both);
-        assert!(result.contains("    1:# Guidelines"), "{}", result);
+        assert!(result.contains("    1:rule 1\n"), "{}", result);
         assert_eq!(note, "Read reviews.json, guidelines.md:1-40");
-        // The same again, however the paths are written: told it has it.
-        let (result, note) = tooling.explore(r#"{"paths": ["./reviews.json", " guidelines.md:1-40"]}"#);
-        assert!(result.starts_with("You already read exactly this"), "{}", result);
-        assert_eq!(note, "Asked to read ./reviews.json, guidelines.md:1-40 again");
-        // Other lines, or a file changed since, are read.
-        assert!(tooling.explore(r#"{"paths": ["guidelines.md"]}"#).0.contains("    1:# Guidelines"));
-        std::fs::write(dir.path().join("reviews.json"), "[1]\n").unwrap();
-        assert!(tooling.explore(both).0.contains("    1:[1]"));
+        // The same again, in any order: not sent, and pointed at the rest.
+        let (result, note) = tooling.explore(r#"{"paths": ["./guidelines.md:1-40", "reviews.json"]}"#);
+        assert!(result.contains("`guidelines.md` lines 1-40: already read, above"), "{}", result);
+        assert!(result.contains("lines you haven't read start at `guidelines.md:41-…`"), "{}", result);
+        assert!(result.contains("`reviews.json`: already read, above, and not changed since; not sent again; you have the whole file"), "{}", result);
+        assert!(result.contains("Nothing new was read.") && !result.contains("rule 1\n"), "{}", result);
+        assert_eq!(note, "Asked to read ./guidelines.md:1-40, reviews.json again");
+        // Lines within those read are read already, however many reads ago.
+        tooling.explore(r#"{"paths": ["guidelines.md:41-50"]}"#);
         assert_eq!(tooling.unread, 0);
+        assert!(tooling.explore(r#"{"paths": ["guidelines.md:10-45"]}"#).0.contains("lines 10-45: already read"));
+        // Lines past them are read, and with the rest the file is all
+        // read. A file read calls ago is given once more: it may be out of
+        // the model's window.
+        let (result, _) = tooling.explore(r#"{"paths": ["reviews.json", "guidelines.md:45-60"]}"#);
+        assert!(result.contains("   60:rule 60") && result.contains("    1:[]"), "{}", result);
+        assert!(tooling.explore(r#"{"paths": ["guidelines.md"]}"#).0.contains("you have the whole file"));
+        // A file changed since is new.
+        std::fs::write(dir.path().join("reviews.json"), "[1]\n").unwrap();
+        let (result, _) = tooling.explore(both);
+        assert!(result.contains("    1:[1]") && result.contains("`guidelines.md` lines 1-40: already read"), "{}", result);
+        assert_eq!(tooling.unread, 0);
+        // The lines read calls ago, once more, and never a third time.
+        let (result, _) = tooling.explore(both);
+        assert!(result.contains("    1:rule 1\n") && result.contains("`reviews.json`: already read"), "{}", result);
 
-        // Going on asking for it: stopped.
-        tooling.explore(both);
-        tooling.explore(both);
+        // Going on asking for what was read: stopped. So is a file that
+        // isn't there, asked for over and over.
+        assert!(tooling.explore(both).0.contains("    1:[1]"));
+        assert!(tooling.explore(both).0.contains("Nothing new was read."));
+        let (_, note) = tooling.explore(r#"{"paths": ["nope.md"]}"#);
+        assert_eq!(note, "Couldn't read nope.md");
         assert!(tooling.stop.is_none());
         tooling.explore(both);
         let why = tooling.stop.as_deref().unwrap();
