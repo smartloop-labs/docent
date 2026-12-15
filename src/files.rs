@@ -437,6 +437,10 @@ pub struct Explored {
     pub new: usize,
     /// Those left out as read already.
     pub again: usize,
+    /// Each path not read and why, by kind: `secret`, `outside`,
+    /// `missing`, `binary`, `not_text` or `unreadable`, for the reply's
+    /// line, as grep's refusals are.
+    pub refused: Vec<(String, &'static str)>,
 }
 
 /// What a turn's `explore` calls have read so far, as a walk of a tree
@@ -607,7 +611,7 @@ pub fn explore_walk(root: &Path, paths: &[String], budget: usize, seen: &mut See
     let (mut new, mut again) = (0, 0);
     let each = (budget / 2).max(EXCERPT_MIN);
     let mut room = budget;
-    let (mut text, mut whole) = (String::new(), Vec::new());
+    let (mut text, mut whole, mut refused) = (String::new(), Vec::new(), Vec::new());
     for asked in paths {
         let asked = asked.trim().trim_start_matches("./");
         let (path, lines) = explore_target(asked);
@@ -615,16 +619,19 @@ pub fn explore_walk(root: &Path, paths: &[String], budget: usize, seen: &mut See
             Ok(found) => found,
             Err(why) => {
                 text.push_str(&format!("\n`{}`: not read; {}\n", asked, why));
+                refused.push((asked.to_string(), "outside"));
                 continue;
             }
         };
         let path = path.as_str();
         if is_secret(root, path, &full) {
             text.push_str(&format!("\n`{}`: not read; {}\n", asked, SECRET));
+            refused.push((asked.to_string(), "secret"));
             continue;
         }
         if is_binary(path) {
             text.push_str(&format!("\n`{}`: build output or debug symbols, not read\n", asked));
+            refused.push((asked.to_string(), "binary"));
             continue;
         }
         if full.is_dir() {
@@ -649,11 +656,14 @@ pub fn explore_walk(root: &Path, paths: &[String], budget: usize, seen: &mut See
                 // An image or a PDF has a tool of its own.
                 let with = crate::media::tool_for(&full).map_or_else(String::new, |tool| format!("; read it with `{}`", tool));
                 text.push_str(&format!("\n`{}`: not text ({} bytes){}\n", path, bytes.len(), with));
+                refused.push((asked.to_string(), "not_text"));
                 continue;
             }
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(e) => {
                 text.push_str(&format!("\n`{}`: not read ({})\n", path, e));
+                let kind = if e.kind() == std::io::ErrorKind::NotFound { "missing" } else { "unreadable" };
+                refused.push((asked.to_string(), kind));
                 continue;
             }
         };
@@ -717,7 +727,7 @@ pub fn explore_walk(root: &Path, paths: &[String], budget: usize, seen: &mut See
     if new == 0 && again > 0 {
         text.push_str(&format!("\nNothing new was read. Don't ask for these again: call `{}` for files or lines you haven't read, or answer from what you have.\n", EXPLORE_TOOL));
     }
-    Explored { text: text.trim_start().to_string(), whole, new, again }
+    Explored { text: text.trim_start().to_string(), whole, new, again, refused }
 }
 
 /// The folder's git branch, remotes and changed files, as `git status
