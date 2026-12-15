@@ -1,8 +1,10 @@
 //! The tools for files the model can't read as text: images and PDFs.
 //!
-//! - `open_image` attaches an image from the project folder to the turn. One
+//! - `open_image` attaches an image from the project folder to the turn,
+//!   simplified first: made a small JPEG, as few pixels as still read well,
+//!   since every pixel is tokens to the vision model. That's also how one
 //!   the agent doesn't take as it is (HEIC from a phone, WebP, TIFF...) is
-//!   made a JPEG first with what the system has: `sips` on macOS,
+//!   opened. It's done with what the system has: `sips` on macOS,
 //!   ImageMagick, libheif or ffmpeg where installed, Windows' own codecs
 //!   through PowerShell. The model can't see an image itself: attached, the
 //!   agent's `image_read` tool has a vision model read it.
@@ -38,9 +40,14 @@ const IMAGE_READ: &str = "image_read";
 /// its time, a hung one doesn't hold the chat for ever.
 const LIMIT: Duration = Duration::from_secs(60);
 
-/// The longer side of an image made for the agent, in pixels: what a vision
-/// model takes in, where a phone's photo is twice that.
-const LONGEST_SIDE: &str = "2048";
+/// The longer side of an image made for the agent, in pixels. A vision
+/// model's tokens go by the pixels: at this a whole image is about a
+/// thousand of them, and a screenshot's text still reads.
+const LONGEST_SIDE: &str = "1024";
+const LONGEST: u32 = 1024;
+
+/// The JPEG quality of an image made for the agent.
+const QUALITY: &str = "80";
 
 /// What `explore` says of a file that isn't text, when one of these tools
 /// reads it.
@@ -64,7 +71,7 @@ pub fn tools() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": IMAGE_TOOL,
-                "description": format!("Open an image file of the project to look at it: PNG, JPEG, HEIC/HEIF, AVIF, WebP, TIFF, GIF or BMP. It's attached to this message, converted to JPEG first when needed. You can't see an image yourself: once it's attached, call `{}` with what you need from it. Don't read an image with `{}` or the shell.", IMAGE_READ, crate::files::EXPLORE_TOOL),
+                "description": format!("Open an image file of the project to look at it: PNG, JPEG, HEIC/HEIF, AVIF, WebP, TIFF, GIF or BMP. It's attached to this message, made a small JPEG first to cost fewer tokens. You can't see an image yourself: once it's attached, call `{}` with what you need from it. Don't read an image with `{}` or the shell.", IMAGE_READ, crate::files::EXPLORE_TOOL),
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -283,7 +290,16 @@ fn program(name: &str) -> Option<Command> {
 
 fn sips(from: &Path, to: &Path) -> Option<Command> {
     let mut command = program("sips")?;
-    command.args(["-s", "format", "jpeg", "-s", "formatOptions", "85", "-Z", LONGEST_SIDE]).arg(from).arg("--out").arg(to);
+    command.args(["-s", "format", "jpeg", "-s", "formatOptions", QUALITY]);
+    // `-Z` makes a small image larger too: only one over the size is fitted.
+    let sides = run_command(program("sips")?.args(["-g", "pixelWidth", "-g", "pixelHeight"]).arg(from)).map(|ran| {
+        let said = String::from_utf8_lossy(&ran.out).into_owned();
+        said.lines().filter_map(|l| l.trim().strip_prefix("pixel")?.rsplit(' ').next()?.parse::<u32>().ok()).max()
+    });
+    if !matches!(sides, Some(Some(side)) if side <= LONGEST) {
+        command.args(["-Z", LONGEST_SIDE]);
+    }
+    command.arg(from).arg("--out").arg(to);
     Some(command)
 }
 
@@ -292,7 +308,10 @@ fn imagemagick(name: &str, from: &Path, to: &Path) -> Option<Command> {
     // The first frame of an animation or a layered file.
     let mut first = from.as_os_str().to_os_string();
     first.push("[0]");
-    command.arg(first).args(["-auto-orient", "-resize", &format!("{0}x{0}>", LONGEST_SIDE), "-quality", "85"]).arg(to);
+    // On white where it's see-through, which a JPEG can't be; nothing kept
+    // of the camera's notes.
+    command.arg(first).args(["-auto-orient", "-background", "white", "-alpha", "remove", "-alpha", "off"]);
+    command.args(["-resize", &format!("{0}x{0}>", LONGEST_SIDE), "-strip", "-quality", QUALITY]).arg(to);
     Some(command)
 }
 
@@ -310,13 +329,15 @@ fn heif_convert(from: &Path, to: &Path) -> Option<Command> {
         return None;
     }
     let mut command = program("heif-convert")?;
-    command.args(["-q", "85"]).arg(from).arg(to);
+    command.args(["-q", QUALITY]).arg(from).arg(to);
     Some(command)
 }
 
 fn ffmpeg(from: &Path, to: &Path) -> Option<Command> {
     let mut command = program("ffmpeg")?;
-    command.args(["-y", "-loglevel", "error", "-i"]).arg(from).args(["-frames:v", "1"]).arg(to);
+    // Made smaller to fit, never larger.
+    let fit = format!("scale='min({0},iw)':'min({0},ih)':force_original_aspect_ratio=decrease", LONGEST_SIDE);
+    command.args(["-y", "-loglevel", "error", "-i"]).arg(from).args(["-frames:v", "1", "-vf", &fit]).arg(to);
     Some(command)
 }
 
@@ -377,6 +398,55 @@ pub fn to_jpeg(from: &Path) -> Result<(PathBuf, &'static str), String> {
     Err(format!("couldn't be converted from {} ({})", kind, tried.join("; ")))
 }
 
+/// The width and height of a PNG or JPEG, read from its header.
+fn pixels(path: &Path) -> Option<(u32, u32)> {
+    let mut head = Vec::new();
+    std::fs::File::open(path).ok()?.take(256 * 1024).read_to_end(&mut head).ok()?;
+    let be = |at: usize, n: usize| head.get(at..at + n).map(|b| b.iter().fold(0u32, |sum, byte| sum << 8 | *byte as u32));
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some((be(16, 4)?, be(20, 4)?));
+    }
+    if !head.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
+    // The segments in turn, to the frame's own, which has the size.
+    let mut at = 2;
+    loop {
+        let marker = *head.get(at + 1)?;
+        if *head.get(at)? != 0xFF {
+            return None;
+        }
+        match marker {
+            0xFF => at += 1,
+            0xD8 | 0x01 | 0xD0..=0xD7 => at += 2,
+            0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => return Some((be(at + 7, 2)?, be(at + 5, 2)?)),
+            _ => at += 2 + be(at + 2, 2)? as usize,
+        }
+    }
+}
+
+/// The image at `from` as the agent is given it: a small JPEG in the temp
+/// folder and the program that made it, or the image as it is, with no
+/// program, when it's one the agent takes and nothing here makes it smaller.
+pub fn simplify(from: &Path) -> Result<(PathBuf, Option<&'static str>), String> {
+    let ready = is_ready_image(from);
+    // Small already: the tokens go by the pixels, and it has few.
+    if ready && pixels(from).is_some_and(|(wide, high)| wide.max(high) <= LONGEST) {
+        return Ok((from.to_path_buf(), None));
+    }
+    let bytes = |path: &Path| std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
+    match to_jpeg(from) {
+        // The JPEG of it came out no lighter.
+        Ok((made, _)) if ready && bytes(&made) >= bytes(from) => {
+            let _ = std::fs::remove_file(&made);
+            Ok((from.to_path_buf(), None))
+        }
+        Ok((made, with)) => Ok((made, Some(with))),
+        Err(_) if ready => Ok((from.to_path_buf(), None)),
+        Err(why) => Err(why),
+    }
+}
+
 fn open_image(path: &str, full: &Path) -> Done {
     let unopened = || format!("Couldn't open {}", path);
     if !full.is_file() {
@@ -385,13 +455,14 @@ fn open_image(path: &str, full: &Path) -> Done {
     if !is_ready_image(full) && !is_convertible_image(full) {
         return Done::failed(format!("`{}` isn't an image this opens ({})", path, IMAGES.join(", ")), unopened());
     }
-    let (attach, how) = if is_ready_image(full) {
-        (full.to_path_buf(), String::new())
-    } else {
-        match to_jpeg(full) {
-            Ok((made, with)) => (made, format!(", converted from {} to JPEG with {}", extension(full).to_uppercase(), with)),
-            Err(why) => return Done::failed(format!("`{}` {}", path, why), unopened()),
+    let (attach, how) = match simplify(full) {
+        Ok((made, Some(with))) if is_ready_image(full) => {
+            let before = std::fs::metadata(full).map(|m| m.len()).unwrap_or_default();
+            (made, format!(", made smaller from {} with {}", size(before), with))
         }
+        Ok((made, Some(with))) => (made, format!(", converted from {} to JPEG with {}", extension(full).to_uppercase(), with)),
+        Ok((as_it_is, None)) => (as_it_is, String::new()),
+        Err(why) => return Done::failed(format!("`{}` {}", path, why), unopened()),
     };
     let bytes = std::fs::metadata(&attach).map(|m| m.len()).unwrap_or_default();
     Done {
@@ -952,6 +1023,23 @@ mod tests {
                 let _ = std::fs::remove_file(jpeg);
             }
             None => assert!(done.result.starts_with("Error: `dot.bmp`"), "{}", done.result),
+        }
+
+        // A large PNG is made a small JPEG; the small one it came to is
+        // left as it is.
+        let big = root.join("big.png");
+        let made = program("magick").and_then(|mut c| run_command(c.args(["-size", "3000x2000", "plasma:"]).arg(&big)));
+        if made.is_some_and(|ran| ran.ok) {
+            let done = run(IMAGE_TOOL, root, r#"{"path": "big.png"}"#, 4_000);
+            let small = done.attach.expect("attached");
+            assert_ne!(small, big);
+            assert!(done.result.contains("made smaller from"), "{}", done.result);
+            assert!(std::fs::metadata(&small).unwrap().len() < std::fs::metadata(&big).unwrap().len() / 4);
+            let kept = root.join("small.jpg");
+            std::fs::rename(&small, &kept).unwrap();
+            assert_eq!(pixels(&big), Some((3000, 2000)));
+            assert!(pixels(&kept).is_some_and(|(wide, high)| wide.max(high) == LONGEST), "{:?}", pixels(&kept));
+            assert_eq!(simplify(&kept), Ok((kept.clone(), None)));
         }
 
         let written = run(PDF_WRITE_TOOL, root, r##"{"path": "out/report.pdf", "content": "# Report\n\nThe quick brown fox."}"##, 4_000);

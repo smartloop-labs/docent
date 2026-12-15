@@ -4801,12 +4801,12 @@ impl App {
             }
             Some(paths) => {
                 for path in paths {
-                    // A photo as a phone keeps it, or another image the
-                    // agent doesn't take: made a JPEG with what the system
-                    // has, and attached as that.
-                    let path = if crate::media::is_convertible_image(&path) {
-                        match crate::media::to_jpeg(&path) {
-                            Ok((jpeg, _)) => jpeg,
+                    // An image is attached as a small JPEG, made with what
+                    // the system has: fewer tokens to read, and a photo as
+                    // a phone keeps it is one the agent doesn't take.
+                    let path = if is_image(&path) || crate::media::is_convertible_image(&path) {
+                        match crate::media::simplify(&path) {
+                            Ok((image, _)) => image,
                             Err(why) => {
                                 let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
                                 self.entries.push(Entry::Error(format!("Can't attach {}: it {}", name, why)));
