@@ -133,9 +133,21 @@ impl Done {
     }
 }
 
+/// The file among those `dropped` on the turn's prompt that `asked` names:
+/// by its name alone, as the message gives it, or by its full path.
+pub fn dropped_named<'a>(dropped: &'a [PathBuf], asked: &str) -> Option<&'a Path> {
+    let asked = asked.trim().trim_start_matches("./");
+    dropped
+        .iter()
+        .map(PathBuf::as_path)
+        .find(|file| !asked.is_empty() && (Path::new(asked) == *file || file.file_name().is_some_and(|name| name == asked)))
+}
+
 /// Run the call of `name` with `arguments` in the project at `root`;
-/// `budget` is the characters of text one call returns.
-pub fn run(name: &str, root: &Path, arguments: &str, budget: usize) -> Done {
+/// `budget` is the characters of text one call returns. A file `dropped`
+/// on the turn's prompt is opened or read by its name, where it is, though
+/// it's outside the folder: the user gave it.
+pub fn run(name: &str, root: &Path, arguments: &str, budget: usize, dropped: &[PathBuf]) -> Done {
     let arguments: Value = match arguments.trim() {
         "" => json!({}),
         text => match serde_json::from_str(text) {
@@ -155,9 +167,15 @@ pub fn run(name: &str, root: &Path, arguments: &str, budget: usize) -> Done {
     let Some(asked) = asked else {
         return Done::failed("no `path` given; give {\"path\": \"...\"}, a file of the project".to_string(), format!("`{}` called with no path", name));
     };
-    let (path, full) = match inside(root, &asked) {
-        Ok(found) => found,
-        Err(why) => return Done::failed(format!("`{}`: {}", asked, why), format!("Couldn't open {}", asked)),
+    // A file of the project by that name comes first.
+    let given = dropped_named(dropped, &asked)
+        .filter(|_| name != PDF_WRITE_TOOL && !inside(root, &asked).is_ok_and(|(_, full)| full.exists()));
+    let (path, full) = match given {
+        Some(file) => (file.file_name().map_or_else(|| asked.clone(), |n| n.to_string_lossy().into_owned()), file.to_path_buf()),
+        None => match inside(root, &asked) {
+            Ok(found) => found,
+            Err(why) => return Done::failed(format!("`{}`: {}", asked, why), format!("Couldn't open {}", asked)),
+        },
     };
     match name {
         IMAGE_TOOL => open_image(&path, &full),
@@ -943,7 +961,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("notes.txt"), "hello").unwrap();
-        let result = |name: &str, arguments: &str| run(name, root, arguments, 4_000).result;
+        let result = |name: &str, arguments: &str| run(name, root, arguments, 4_000, &[]).result;
         assert!(result(IMAGE_TOOL, "{").starts_with("Error: the arguments aren't valid JSON"));
         assert!(result(IMAGE_TOOL, "{}").starts_with("Error: no `path` given"));
         assert!(result(IMAGE_TOOL, r#"{"path": "gone.heic"}"#).contains("no such file"));
@@ -958,11 +976,32 @@ mod tests {
     }
 
     #[test]
+    fn a_file_dropped_on_the_prompt_is_read_by_its_name() {
+        let (project, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dropped = vec![elsewhere.path().join("brief.pdf")];
+        std::fs::write(&dropped[0], b"not a pdf").unwrap();
+        let read = |dropped: &[PathBuf]| run(PDF_READ_TOOL, project.path(), r#"{"path": "brief.pdf"}"#, 4_000, dropped).result;
+        // Not in the folder: found where it was dropped from, by its name
+        // or its full path.
+        assert!(read(&[]).starts_with("Error: `brief.pdf`: no such file"));
+        assert_eq!(read(&dropped), "Error: `brief.pdf` isn't a PDF");
+        let full = serde_json::json!({"path": dropped[0]}).to_string();
+        assert_eq!(run(PDF_READ_TOOL, project.path(), &full, 4_000, &dropped).result, "Error: `brief.pdf` isn't a PDF");
+        assert_eq!(dropped_named(&dropped, "other.pdf"), None);
+        // One written is the project's, and so is one read that's there.
+        let written = run(PDF_WRITE_TOOL, project.path(), r#"{"path": "brief.pdf"}"#, 4_000, &dropped);
+        assert_eq!(std::fs::read(&dropped[0]).unwrap(), b"not a pdf", "{}", written.result);
+        std::fs::remove_file(project.path().join("brief.pdf")).ok();
+        std::fs::write(project.path().join("brief.pdf"), b"%PDF-").unwrap();
+        assert!(!read(&dropped).contains("isn't a PDF"));
+    }
+
+    #[test]
     fn an_image_the_agent_takes_is_attached_as_it_is() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("shot.PNG"), b"png").unwrap();
         // The path by another name, as a model gives it.
-        let done = run(IMAGE_TOOL, dir.path(), r#"{"file": "shot.PNG"}"#, 4_000);
+        let done = run(IMAGE_TOOL, dir.path(), r#"{"file": "shot.PNG"}"#, 4_000, &[]);
         assert_eq!(done.attach.as_deref(), Some(dir.path().join("shot.PNG").as_path()));
         assert_eq!(done.note, "Opened shot.PNG");
         assert!(done.result.contains("call the `image_read` tool"), "{}", done.result);
@@ -1014,7 +1053,7 @@ mod tests {
         bmp.extend([0u8; 24]);
         bmp.extend([0, 0, 255, 0]);
         std::fs::write(root.join("dot.bmp"), &bmp).unwrap();
-        let done = run(IMAGE_TOOL, root, r#"{"path": "dot.bmp"}"#, 4_000);
+        let done = run(IMAGE_TOOL, root, r#"{"path": "dot.bmp"}"#, 4_000, &[]);
         match &done.attach {
             Some(jpeg) => {
                 let bytes = std::fs::read(jpeg).unwrap();
@@ -1030,7 +1069,7 @@ mod tests {
         let big = root.join("big.png");
         let made = program("magick").and_then(|mut c| run_command(c.args(["-size", "3000x2000", "plasma:"]).arg(&big)));
         if made.is_some_and(|ran| ran.ok) {
-            let done = run(IMAGE_TOOL, root, r#"{"path": "big.png"}"#, 4_000);
+            let done = run(IMAGE_TOOL, root, r#"{"path": "big.png"}"#, 4_000, &[]);
             let small = done.attach.expect("attached");
             assert_ne!(small, big);
             assert!(done.result.contains("made smaller from"), "{}", done.result);
@@ -1042,22 +1081,22 @@ mod tests {
             assert_eq!(simplify(&kept), Ok((kept.clone(), None)));
         }
 
-        let written = run(PDF_WRITE_TOOL, root, r##"{"path": "out/report.pdf", "content": "# Report\n\nThe quick brown fox."}"##, 4_000);
+        let written = run(PDF_WRITE_TOOL, root, r##"{"path": "out/report.pdf", "content": "# Report\n\nThe quick brown fox."}"##, 4_000, &[]);
         if written.result.starts_with("Error: nothing on this machine makes a PDF") {
             return;
         }
         assert!(written.result.starts_with("Wrote `out/report.pdf`"), "{}", written.result);
         assert!(std::fs::read(root.join("out/report.pdf")).unwrap().starts_with(b"%PDF"));
         let again = r##"{"path": "out/report.pdf", "content": "# Report\n\nThe quick brown fox."}"##;
-        assert!(run(PDF_WRITE_TOOL, root, again, 4_000).result.starts_with("Replaced"));
+        assert!(run(PDF_WRITE_TOOL, root, again, 4_000, &[]).result.starts_with("Replaced"));
 
-        let read = run(PDF_READ_TOOL, root, r#"{"path": "out/report.pdf", "pages": "1"}"#, 4_000);
+        let read = run(PDF_READ_TOOL, root, r#"{"path": "out/report.pdf", "pages": "1"}"#, 4_000, &[]);
         // Nothing here reads a PDF's text: attached for the agent to.
         if read.attach.is_some() {
             return;
         }
         assert!(read.result.contains("--- page 1 ---") && read.result.contains("The quick brown fox."), "{}", read.result);
         assert!(read.note.starts_with("Read out/report.pdf (page 1"), "{}", read.note);
-        assert!(run(PDF_READ_TOOL, root, r#"{"path": "out/report.pdf", "pages": "9"}"#, 4_000).result.contains("no page 9"));
+        assert!(run(PDF_READ_TOOL, root, r#"{"path": "out/report.pdf", "pages": "9"}"#, 4_000, &[]).result.contains("no page 9"));
     }
 }

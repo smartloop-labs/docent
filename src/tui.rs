@@ -1389,6 +1389,9 @@ struct Sent {
     message: String,
     /// Ids of the files uploaded with it.
     attachments: Vec<String>,
+    /// The files dropped on its prompt, where they are: the agent's tools
+    /// find one by its name, though it's outside the folder.
+    dropped: Vec<std::path::PathBuf>,
     cwd: Option<std::path::PathBuf>,
     files_dir: Option<std::path::PathBuf>,
     /// The files the agent has read whole, with `explore`, which a reply
@@ -1510,7 +1513,7 @@ impl Tooling {
                     let done = match self.sent.files_dir.clone().or_else(|| self.sent.cwd.clone()) {
                         Some(root) => {
                             let budget = if self.sent.budget == 0 { files::DEFAULT_BUDGET } else { self.sent.budget };
-                            crate::media::run(&call.name, &root, &call.arguments, budget)
+                            crate::media::run(&call.name, &root, &call.arguments, budget, &self.sent.dropped)
                         }
                         None => crate::media::Done {
                             result: "Error: there's no project folder to read.".to_string(),
@@ -1572,6 +1575,17 @@ impl Tooling {
             self.overview = true;
             return (files::explore_overview(&root), "Read the codebase's overview".to_string());
         }
+        // A document dropped on the prompt isn't in the folder: its text
+        // came with the message, and the agent is told where.
+        let (given, paths): (Vec<String>, Vec<String>) = paths.into_iter().partition(|asked| {
+            let name = asked.trim().trim_start_matches("./");
+            crate::media::dropped_named(&self.sent.dropped, name).is_some() && !root.join(name).exists()
+        });
+        let told: String = given.iter().map(|asked| dropped_told(asked.trim())).collect();
+        if paths.is_empty() {
+            self.read_nothing();
+            return (told, format!("{} came with the message", given.iter().map(|p| p.trim()).collect::<Vec<_>>().join(", ")));
+        }
         let budget = if self.sent.budget == 0 { files::DEFAULT_BUDGET } else { self.sent.budget };
         // The turn's reads are a walk: lines given aren't given again
         // straight after, nor a third time, while their file is as it
@@ -1582,7 +1596,7 @@ impl Tooling {
         if read.new == 0 {
             self.read_nothing();
             let note = if read.again > 0 { "Asked to read {} again" } else { "Couldn't read {}" };
-            return (read.text, note.replace("{}", &format!("{}{}", shown.join(", "), more)));
+            return (told + &read.text, note.replace("{}", &format!("{}{}", shown.join(", "), more)));
         }
         // Later results push the overview out of the agent's window: after
         // a read it may be asked for again.
@@ -1592,7 +1606,7 @@ impl Tooling {
                 self.sent.whole.push(path);
             }
         }
-        (read.text, format!("Read {}{}", shown.join(", "), more))
+        (told + &read.text, format!("Read {}{}", shown.join(", "), more))
     }
 
     /// An `explore` call read nothing new: enough of them running, and the
@@ -1621,6 +1635,33 @@ impl Tooling {
             }
         }
     }
+}
+
+/// What `explore` says to a file dropped on the prompt, asked for by `name`.
+fn dropped_told(name: &str) -> String {
+    format!(
+        "\n`{name}`: not read; it was dropped on the prompt and isn't in the project folder. Its text is in the user's \
+         message, under `ATTACHMENT [{name}]:`. Answer from that; for the pages of a PDF, `{}` reads it by this name.\n",
+        crate::media::PDF_READ_TOOL
+    )
+}
+
+/// What the agent is told of the documents among `files`, dropped on the
+/// prompt: where their text is, and that they aren't files of the folder,
+/// so it doesn't go looking for them. Nothing of images, which it reads
+/// with a tool of its own.
+fn dropped_note(files: &[Attachment]) -> Option<String> {
+    let names: Vec<String> = files.iter().filter(|file| !is_image(&file.path)).map(|file| format!("`{}`", file.name())).collect();
+    let (it, its, is) = match names.len() {
+        0 => return None,
+        1 => ("It", "its text is", "isn't a file"),
+        _ => ("They", "the text of each is", "aren't files"),
+    };
+    Some(format!(
+        "(Attached to this message: {}. {it} {is} of the project folder: {its} at the top of this message, under \
+         `ATTACHMENT [its name]:`. Answer from that text; don't look for the file.)",
+        names.join(", ")
+    ))
 }
 
 /// The paths an `explore` call's `arguments` name, none for the overview:
@@ -2450,7 +2491,8 @@ impl App {
             self.entries.push(Entry::Warning(warning));
         }
         let budget = files::budget_for(self.window);
-        let sent = Sent { system, message, attachments: Vec::new(), cwd, files_dir, whole: Vec::new(), budget };
+        let dropped = files.iter().map(|file| file.path.clone()).collect();
+        let sent = Sent { system, message, attachments: Vec::new(), dropped, cwd, files_dir, whole: Vec::new(), budget };
         if deps.is_empty() {
             return self.start_sent(project, sent, files);
         }
@@ -5043,6 +5085,9 @@ impl App {
         let mut message = input.clone();
         for file in &files {
             message = message.replace(&file.label, &file.name());
+        }
+        if let Some(note) = dropped_note(&files) {
+            message = format!("{}\n\n{}", message, note);
         }
         if !self.shell_context.is_empty() {
             message = format!("{}\n\n{}", std::mem::take(&mut self.shell_context).join("\n\n"), message);
@@ -9053,6 +9098,31 @@ mod tests {
         // A tool that isn't one of them is told which are.
         let (_, _) = tooling.called("", vec![call("call_3", "view", "{}")]);
         assert!(tooling.calls[0].result.as_deref().unwrap().contains("`open_image`, `read_pdf` and `write_pdf`"));
+    }
+
+    #[test]
+    fn a_document_dropped_on_the_prompt_isnt_looked_for_in_the_folder() {
+        let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").unwrap();
+        let doc = |name: &str| Attachment { label: "[Doc 1]".into(), path: elsewhere.path().join(name) };
+        // The agent is told where its text is; of an image, nothing.
+        let note = dropped_note(&[doc("brief.pdf"), doc("shot.png")]).unwrap();
+        assert!(note.starts_with("(Attached to this message: `brief.pdf`. It isn't a file of the project folder"), "{}", note);
+        assert!(dropped_note(&[doc("brief.pdf"), doc("sums.csv")]).unwrap().contains("`brief.pdf`, `sums.csv`. They aren't files"));
+        assert_eq!(dropped_note(&[doc("shot.png")]), None);
+
+        // Asked for all the same, it's told again, and the rest is read.
+        let sent = Sent { files_dir: Some(dir.path().to_path_buf()), dropped: vec![elsewhere.path().join("brief.pdf")], ..Default::default() };
+        let mut tooling = Tooling { sent, ..Default::default() };
+        let (result, note) = tooling.explore(r#"{"paths": ["brief.pdf"]}"#);
+        assert!(result.contains("`brief.pdf`: not read; it was dropped on the prompt") && result.contains("`ATTACHMENT [brief.pdf]:`"), "{}", result);
+        assert_eq!(note, "brief.pdf came with the message");
+        let (result, note) = tooling.explore(r#"{"paths": ["./brief.pdf", "main.rs"]}"#);
+        assert!(result.contains("it was dropped on the prompt") && result.contains("fn main() {}"), "{}", result);
+        assert_eq!(note, "Read main.rs");
+        // A file of the folder by that name is the one read.
+        std::fs::write(dir.path().join("brief.pdf"), "x").unwrap();
+        assert!(!tooling.explore(r#"{"paths": ["brief.pdf"]}"#).0.contains("dropped on the prompt"));
     }
 
     #[test]
