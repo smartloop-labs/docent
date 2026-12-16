@@ -4842,7 +4842,7 @@ impl App {
                 self.cursor = self.input.chars().count();
             }
             Some(paths) => {
-                for path in paths {
+                for path in self.files_dropped(paths) {
                     // An image is attached as a small JPEG, made with what
                     // the system has: fewer tokens to read, and a photo as
                     // a phone keeps it is one the agent doesn't take.
@@ -4882,6 +4882,36 @@ impl App {
             }
             None => self.insert(&text.replace("\r\n", "\n").replace('\r', "\n")),
         }
+    }
+
+    /// The files to attach of what was dropped: a file as it is, a folder
+    /// as the images and documents in it and the folders under it. No more
+    /// than `FOLDER_FILES` of one folder, and it says so of the rest, and of
+    /// a folder with none.
+    fn files_dropped(&mut self, paths: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
+        for path in paths {
+            if !path.is_dir() {
+                files.push(path);
+                continue;
+            }
+            let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+            let mut found = Vec::new();
+            folder_files(&path, 0, &mut found);
+            if found.is_empty() {
+                self.entries.push(Entry::Error(format!("Can't attach {}: no images or documents in it", name)));
+            } else if found.len() > FOLDER_FILES {
+                self.entries.push(Entry::Error(format!(
+                    "Attached the first {} of the {} files in {}; drop the others themselves",
+                    FOLDER_FILES,
+                    found.len(),
+                    name
+                )));
+                found.truncate(FOLDER_FILES);
+            }
+            files.extend(found);
+        }
+        files
     }
 
     /// Move the cursor to the same column one line up or down, if there is
@@ -5051,7 +5081,8 @@ impl App {
             // the agent with the next prompt.
             _ if input.starts_with('!') => self.run_shell(input[1..].trim().to_string()),
             // `/<skill>` goes to the agent, which runs that skill.
-            _ if command.starts_with('/') && !self.is_skill(command) => {
+            // A path isn't a command: it goes to the agent like any other prompt.
+            _ if command.starts_with('/') && !command[1..].contains('/') && !self.is_skill(command) => {
                 self.entries.push(Entry::Error(format!("Unknown command {}; try /help", command)));
             }
             _ => {
@@ -7718,9 +7749,38 @@ impl Attachment {
     }
 }
 
-/// The files in a paste, when it's nothing but paths to existing files, as
-/// a terminal pastes a dropped file: quoted, or with spaces escaped
-/// (`My\ Report.pdf`), or as a `file://` URL.
+/// The most files a dropped folder attaches.
+const FOLDER_FILES: usize = 20;
+
+/// How far under a dropped folder its files are looked for.
+const FOLDER_DEPTH: usize = 8;
+
+/// The images and documents in `dir` and the folders under it, in name
+/// order, a folder's own files before those of its folders. Hidden files
+/// and folders are left out.
+fn folder_files(dir: &std::path::Path, depth: usize, found: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.')))
+        .collect();
+    entries.sort();
+    let (folders, files): (Vec<_>, Vec<_>) = entries.into_iter().partition(|path| path.is_dir());
+    found.extend(
+        files.into_iter().filter(|path| is_image(path) || is_document(path) || crate::media::is_convertible_image(path)),
+    );
+    if depth < FOLDER_DEPTH {
+        for folder in folders {
+            folder_files(&folder, depth + 1, found);
+        }
+    }
+}
+
+/// The files and folders in a paste, when it's nothing but paths to
+/// existing ones, as a terminal pastes a drop: quoted, or with spaces
+/// escaped (`My\ Report.pdf`), or as a `file://` URL. Or one path as it's
+/// copied, its spaces as they are.
 fn dropped_files(text: &str) -> Option<Vec<std::path::PathBuf>> {
     let mut paths = Vec::new();
     let mut current = String::new();
@@ -7753,7 +7813,11 @@ fn dropped_files(text: &str) -> Option<Vec<std::path::PathBuf>> {
         })
         .map(std::path::PathBuf::from)
         .collect();
-    (!files.is_empty() && files.iter().all(|f| f.is_file())).then_some(files)
+    if !files.is_empty() && files.iter().all(|f| f.exists()) {
+        return Some(files);
+    }
+    let whole = std::path::PathBuf::from(text.trim());
+    (whole.is_absolute() && whole.exists()).then(|| vec![whole])
 }
 
 fn is_image(path: &std::path::Path) -> bool {
@@ -11640,6 +11704,64 @@ mod tests {
         app.paste("these two");
         assert_eq!(app.input, "compare [Image 1] these two");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_dropped_folder_attaches_the_files_in_it_and_under_it() {
+        let dir = std::env::temp_dir().join(format!("slp-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let nested = dir.join("Legal cap").join("contracts");
+        std::fs::create_dir_all(&nested).unwrap();
+        let deck = dir.join("Legal cap").join("deck.pdf");
+        let sow = nested.join("SOW.docx");
+        std::fs::write(&deck, b"pdf").unwrap();
+        std::fs::write(&sow, b"docx").unwrap();
+        std::fs::write(nested.join("bundle.zip"), b"zip").unwrap();
+        std::fs::write(nested.join(".DS_Store"), b"").unwrap();
+        let folder = dir.join("Legal cap");
+
+        // A folder is a drop too, escaped or as its path is copied.
+        assert_eq!(dropped_files(&folder.display().to_string().replace(' ', "\\ ")), Some(vec![folder.clone()]));
+        assert_eq!(dropped_files(&folder.display().to_string()), Some(vec![folder.clone()]));
+        assert_eq!(dropped_files(&sow.display().to_string()), Some(vec![sow.clone()]));
+
+        let mut app = app();
+        app.phase = Phase::Ready;
+        app.project = Some(("p1".into(), "Default".into()));
+        app.paste(&folder.display().to_string());
+        assert_eq!(app.input, "[Doc 1] [Doc 2] ");
+        assert_eq!(app.attachments.iter().map(|a| a.path.clone()).collect::<Vec<_>>(), [deck, sow]);
+        assert!(app.entries.is_empty());
+
+        // One with nothing to read says so, and attaches nothing.
+        let empty = dir.join("empty");
+        std::fs::create_dir_all(empty.join("deeper")).unwrap();
+        app.paste(&empty.display().to_string());
+        assert_eq!(app.attachments.len(), 2);
+        assert!(matches!(app.entries.last(), Some(Entry::Error(e)) if e.contains("Can't attach empty: no images or documents")));
+
+        // And one with too many attaches the first of them.
+        let many = dir.join("many");
+        std::fs::create_dir_all(&many).unwrap();
+        for n in 0..FOLDER_FILES + 3 {
+            std::fs::write(many.join(format!("note-{:02}.txt", n)), b"text").unwrap();
+        }
+        app.paste(&many.display().to_string());
+        assert_eq!(app.attachments.len(), 2 + FOLDER_FILES);
+        assert!(matches!(app.entries.last(), Some(Entry::Error(e)) if e.contains("Attached the first 20 of the 23 files in many")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_path_typed_first_isnt_an_unknown_command() {
+        let mut app = app();
+        app.phase = Phase::Ready;
+        app.input = "/Users/someone/Downloads/Missing what does it say".into();
+        app.submit();
+        assert!(!app.entries.iter().any(|e| matches!(e, Entry::Error(e) if e.contains("Unknown command"))));
+        app.input = "/nosuchcommand".into();
+        app.submit();
+        assert!(matches!(app.entries.last(), Some(Entry::Error(e)) if e.contains("Unknown command /nosuchcommand")));
     }
 
     #[test]
