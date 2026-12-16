@@ -329,9 +329,8 @@ impl ToolCalls {
 
 /// The body of a turn's request.
 pub fn request_body(request: &Request) -> serde_json::Value {
-    // The server-side orchestrator always picks the model that actually
-    // serves the turn; "sl-mini" here just names the entry point it routes
-    // through, not a choice the caller gets to make.
+    // `auto` leaves the choice to the agent: the enabled model it recommends
+    // for this machine answers the turn.
     // Files uploaded as assets ride along by id; the agent puts their
     // contents in front of the message.
     let mut user = serde_json::json!({"role": "user", "content": request.message});
@@ -349,7 +348,7 @@ pub fn request_body(request: &Request) -> serde_json::Value {
     // The model reads the folder itself instead, with `explore`, as far as
     // the request needs.
     let mut body = serde_json::json!({
-        "model": "sl-mini",
+        "model": "auto",
         "messages": messages,
         "session_id": request.session_id,
         "project_id": request.project_id,
