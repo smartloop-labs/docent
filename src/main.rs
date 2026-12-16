@@ -595,23 +595,46 @@ pub fn model_rows(client: &Client, project_id: &str) -> Result<Vec<ModelRow>, St
         .unwrap_or_default()
         .iter()
         .map(|model| {
-            let mut row = model_row(model, state.get(model["name"].as_str().unwrap_or_default()), total_gb);
+            let entry = state.get(model["name"].as_str().unwrap_or_default());
+            let mut row = model_row(model, entry, total_gb);
+            let dir = model["model_id"].as_str().and_then(local_model_dir);
+            // The agent's flag only follows downloads it made: weights put in
+            // the models folder by hand count too, as the agent finds them
+            // there when it loads the model.
+            if !row.downloaded
+                && row.local
+                && !registered_remote(model, entry)
+                && dir.as_deref().is_some_and(has_weights)
+            {
+                row.downloaded = true;
+            }
             if row.downloaded {
-                row.disk_bytes = model["model_id"].as_str().and_then(model_disk_bytes);
+                row.disk_bytes = dir.as_deref().and_then(dir_bytes);
             }
             row
         })
         .collect())
 }
 
-/// What the files of `model_id` take in the workspace's `models/`, as
-/// Ollama's list shows: only for the agent this CLI runs, on this machine.
-fn model_disk_bytes(model_id: &str) -> Option<u64> {
+/// Where `model_id`'s files go in SLP's shared `models/`: only for the agent
+/// this CLI runs, on this machine.
+fn local_model_dir(model_id: &str) -> Option<std::path::PathBuf> {
     if !is_local() || model_id.is_empty() || model_id.split('/').any(|part| part == "..") {
         return None;
     }
-    let dir = framework::find_workspace()?.join("models").join(model_id);
-    let bytes: u64 = std::fs::read_dir(&dir)
+    Some(framework::models_dir().join(model_id))
+}
+
+/// Whether `dir` holds a model's weights as the agent judges them: a `.gguf`
+/// other than a vision projector (`mmproj`), in it or its `bin/`, and no
+/// `.part` of a download still under way.
+fn has_weights(dir: &std::path::Path) -> bool {
+    smartloop::api::routers::init::gguf_exists(&dir.to_string_lossy())
+}
+
+/// What the files in `dir` take on disk.
+fn dir_bytes(dir: &std::path::Path) -> Option<u64> {
+    let bytes: u64 = std::fs::read_dir(dir)
         .ok()?
         .flatten()
         .filter_map(|entry| entry.metadata().ok())
@@ -619,6 +642,12 @@ fn model_disk_bytes(model_id: &str) -> Option<u64> {
         .map(|meta| meta.len())
         .sum();
     (bytes > 0).then_some(bytes)
+}
+
+/// Registered to run in the cloud, by the catalog or by the project's own
+/// `entry` for the model.
+fn registered_remote(model: &serde_json::Value, entry: Option<&serde_json::Value>) -> bool {
+    model["type"].as_str() == Some("remote") || entry.is_some_and(|m| m["type"].as_str() == Some("remote"))
 }
 
 /// One catalog `model` as a row, with the project's `entry` for it, on a
@@ -630,7 +659,7 @@ pub fn model_row(model: &serde_json::Value, entry: Option<&serde_json::Value>, t
     // Registered to run in the cloud, by the catalog or by the project's own
     // entry: signed out, the catalog no longer folds a cloud registration in,
     // but the project still has the model there, with nothing downloaded.
-    let remote = model["type"].as_str() == Some("remote") || entry.is_some_and(|m| m["type"].as_str() == Some("remote"));
+    let remote = registered_remote(model, entry);
     ModelRow {
         capabilities: model["capabilities"]
             .as_array()
@@ -1371,6 +1400,20 @@ mod tests {
         assert!(!row.downloaded, "nothing of it is on disk");
         let on = model_row(&model, Some(&serde_json::json!({"type": "remote", "downloaded": true, "enabled": true})), 16.0);
         assert!(on.cloud && on.enabled);
+    }
+
+    #[test]
+    fn weights_put_in_by_hand_count_but_a_projector_alone_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("Qwen").join("Qwen3-VL-4B");
+        std::fs::create_dir_all(&model).unwrap();
+        assert!(!has_weights(&model), "an empty folder holds no model");
+        std::fs::write(model.join("mmproj-Qwen3-VL-4B-F16.gguf"), b"x").unwrap();
+        assert!(!has_weights(&model), "a vision projector isn't the model");
+        std::fs::write(model.join("Qwen3-VL-4B-Q4_K_M.gguf"), b"x").unwrap();
+        assert!(has_weights(&model));
+        std::fs::write(model.join("Qwen3-VL-4B-Q8_0.gguf.part"), b"x").unwrap();
+        assert!(!has_weights(&model), "a download still under way");
     }
 
     #[test]
