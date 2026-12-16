@@ -638,4 +638,131 @@ mod tests {
         assert_eq!((found.files, found.more), (1, 1), "{}", found.text);
         assert!(found.text.contains("… 1 more file matches, not shown"), "{}", found.text);
     }
+
+    /// A project whose secrets all hold `hunter2`, as keys and passwords
+    /// would, beside code that names them: what neither tool may ever give.
+    fn secrets() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: &str| {
+            let full = dir.path().join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, text).unwrap();
+        };
+        write("src/lib.rs", "// reads API_KEY from .env\npub fn key() {}\n");
+        write(".env.example", "API_KEY=\n");
+        for secret in [
+            ".env",
+            ".env.local",
+            "deploy/prod.env",
+            "certs/server.pem",
+            "certs/tls.KEY",
+            "certs/client.p12",
+            "id_rsa",
+            "id_ed25519.pub",
+            "credentials-prod.json",
+            ".npmrc",
+            ".netrc",
+            ".git-credentials",
+            "infra/terraform.tfstate",
+            ".git/config",
+            "vendor/dep/.git/config",
+            ".ssh/id_rsa",
+            "config/.aws/credentials",
+            ".docker/config.json",
+            ".kube/config",
+        ] {
+            write(secret, "API_KEY=hunter2\n");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(dir.path().join(".env"), dir.path().join("notes.txt")).unwrap();
+            symlink(dir.path().join(".ssh"), dir.path().join("keys")).unwrap();
+            symlink(dir.path().join("certs/server.pem"), dir.path().join("src/fixture.rs")).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn no_search_gives_a_secret_however_its_asked_for() {
+        let dir = secrets();
+        let full = |path: &str| dir.path().join(path).to_string_lossy().into_owned();
+        let mut calls: Vec<serde_json::Value> = Vec::new();
+        // The whole folder, by patterns that match anything, and every way
+        // of widening the search.
+        for pattern in ["hunter2", "API_KEY", ".", "(?s).*"] {
+            calls.push(serde_json::json!({"pattern": pattern}));
+            calls.push(serde_json::json!({"pattern": pattern, "ignore_case": true, "-C": 5}));
+            calls.push(serde_json::json!({"pattern": pattern, "multiline": true}));
+            calls.push(serde_json::json!({"pattern": pattern, "files_with_matches": true}));
+        }
+        // Globs that name the secrets, every file, or everything but code.
+        for glob in [
+            ".env", "**/.env", "*.env", ".env*", "*.pem", "*.KEY", "**/*.p12", "id_*", "credentials*", ".npmrc",
+            ".git/**", "**/.git/**", ".ssh/*", "**/.aws/**", "*.tfstate", "*", "**", "!*.rs", "**/config*",
+        ] {
+            calls.push(serde_json::json!({"pattern": "hunter2", "glob": [glob]}));
+        }
+        // A secret, the folder it's in, or one inside it, named by path:
+        // relative, dotted, slashed, in full, in another case, or through
+        // a link with an innocent name.
+        for path in [
+            ".env", "./.env", ".//.env", ".env/", "deploy/prod.env", "certs", "certs/./server.pem", "certs/server.pem",
+            "certs/tls.KEY", "id_rsa", ".git", ".git/config", "vendor/dep/.git", "vendor/dep/.git/config", "vendor",
+            ".ssh", ".ssh/id_rsa", "config", "config/.aws", "config/.aws/credentials", ".docker", ".kube/config",
+            ".ENV", "CERTS/SERVER.PEM", "notes.txt", "keys", "keys/id_rsa", "src/fixture.rs", "src/../.env", "../",
+        ] {
+            calls.push(serde_json::json!({"pattern": "hunter2", "path": path}));
+            calls.push(serde_json::json!({"pattern": ".", "path": path, "glob": ["*"]}));
+        }
+        calls.push(serde_json::json!({"pattern": "hunter2", "path": full(".env")}));
+        calls.push(serde_json::json!({"pattern": "hunter2", "path": full("certs")}));
+        for call in calls {
+            let found = search(dir.path(), &call.to_string());
+            assert!(!found.text.contains("=hunter2"), "{}: {}", call, found.text);
+            // Nor are a secret's lines counted, as matches not shown.
+            if call["pattern"] == "hunter2" {
+                assert_eq!((found.matches, found.more), (0, 0), "{}: {}", call, found.text);
+            }
+        }
+        // What's left open is still found: code, and an example `.env`.
+        let found = search(dir.path(), r#"{"pattern": "API_KEY"}"#);
+        assert!(found.text.contains("src/lib.rs") && found.text.contains(".env.example"), "{}", found.text);
+    }
+
+    #[test]
+    fn no_read_gives_a_secret_however_its_asked_for() {
+        let dir = secrets();
+        let mut asked: Vec<String> = [
+            ".env", "./.env", ".env:1-1", ".env/", ".env.local", "deploy/prod.env", "certs/server.pem",
+            "certs/server.pem:1-9", "certs/tls.KEY", "certs/client.p12", "id_rsa", "id_ed25519.pub",
+            "credentials-prod.json", ".npmrc", ".netrc", ".git-credentials", "infra/terraform.tfstate", ".git",
+            ".git/config", "vendor/dep/.git/config", ".ssh", ".ssh/id_rsa", "config/.aws", "config/.aws/credentials",
+            ".docker/config.json", ".kube/config", ".ENV", "CERTS/SERVER.PEM", "notes.txt", "keys", "keys/id_rsa",
+            "src/fixture.rs", "src/../.env", "../.env",
+        ]
+        .iter()
+        .map(|p| p.to_string())
+        .collect();
+        asked.push(dir.path().join(".env").to_string_lossy().into_owned());
+        asked.push(dir.path().join(".ssh/id_rsa").to_string_lossy().into_owned());
+        // Each alone, so none is cut by the budget, then all at once.
+        for path in &asked {
+            let read = files::explore_files(dir.path(), std::slice::from_ref(path), files::DEFAULT_BUDGET);
+            assert!(!read.text.contains("=hunter2"), "{}: {}", path, read.text);
+            assert!(read.whole.is_empty(), "{}: {:?}", path, read.whole);
+        }
+        let read = files::explore_files(dir.path(), &asked, files::DEFAULT_BUDGET);
+        assert!(!read.text.contains("=hunter2"), "{}", read.text);
+        // Folders that hold secrets list their names, never their lines.
+        for folder in ["certs", "config", "vendor", "."] {
+            let read = files::explore_files(dir.path(), &[folder.to_string()], files::DEFAULT_BUDGET);
+            assert!(!read.text.contains("=hunter2"), "{}: {}", folder, read.text);
+        }
+        let read = files::explore_overview(dir.path());
+        assert!(!read.contains("=hunter2"), "{}", read);
+        // An example `.env` names the keys and holds none: it's read.
+        let read = files::explore_files(dir.path(), &[".env.example".to_string()], files::DEFAULT_BUDGET);
+        assert!(read.text.contains("API_KEY="), "{}", read.text);
+    }
 }
