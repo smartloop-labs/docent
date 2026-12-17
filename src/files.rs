@@ -229,8 +229,9 @@ pub fn project_brief(root: &Path, kind: &str) -> String {
 const WALKED: usize = 5_000;
 
 /// The files under `dir` of `root` (`""` for all of it), relative to `root`
-/// and with `/` separators: hidden folders, `.gitignore`d files, build
-/// output, debug symbols and dependencies left out; the manifests first,
+/// and with `/` separators: hidden folders but the project's `.docent/`,
+/// `.gitignore`d files, build output, debug symbols and dependencies left
+/// out; the manifests first,
 /// then by path. At most `WALKED` of them, with whether there were more. In the home
 /// folder, or one holding it, only the top level of `dir`: it holds
 /// everything its owner has, not one project's files.
@@ -246,7 +247,16 @@ fn project_files(root: &Path, dir: &str) -> (Vec<String>, bool) {
         .filter_map(|e| e.path().strip_prefix(root).ok().map(|p| p.to_string_lossy().replace('\\', "/")))
         .filter(|p| !is_binary(p));
     let mut paths: Vec<String> = walk.by_ref().take(WALKED).collect();
-    let more = walk.next().is_some();
+    let mut more = walk.next().is_some();
+    // The project's own `.docent/`, hidden as it is: its skills are the
+    // project's too. Not in the home folder, where `.docent/` holds every
+    // project's data, not this one's.
+    if dir.is_empty() && depth.is_none() && root.join(crate::docent::DIR).is_dir() {
+        let (docent, over) = project_files(root, crate::docent::DIR);
+        let room = WALKED.saturating_sub(paths.len());
+        more |= over || docent.len() > room;
+        paths.extend(docent.into_iter().take(room));
+    }
     let is_manifest = |p: &str| MARKERS.iter().any(|(m, _)| *m == p);
     paths.sort_by_key(|p| (!is_manifest(p), p.clone()));
     (paths, more)
@@ -2721,6 +2731,42 @@ mod tests {
     }
 
     #[test]
+    fn the_projects_own_docent_folder_is_explored_and_nothing_past_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("main.rs"), "fn main() {}\n").unwrap();
+        fs::create_dir_all(dir.path().join(".docent/skills/review")).unwrap();
+        fs::write(dir.path().join(".docent/skills/review/SKILL.md"), "---\nname: review\n---\nRead it.\n").unwrap();
+        fs::write(dir.path().join(".docent/manifest.json"), "{}").unwrap();
+        fs::write(dir.path().join(".docent/.gitignore"), "manifest.json\n").unwrap();
+        // One under a subfolder is no part of this project's own.
+        fs::create_dir_all(dir.path().join("sub/.docent")).unwrap();
+        fs::write(dir.path().join("sub/.docent/notes.md"), "x\n").unwrap();
+
+        let text = explore_overview(dir.path());
+        assert!(text.contains("- .docent/skills/review/SKILL.md (4 lines)\n"), "{}", text);
+        // What's this machine's, kept out of git, isn't listed.
+        assert!(!text.contains("manifest.json") && !text.contains("sub/.docent"), "{}", text);
+        let paths = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let read = explore_files(dir.path(), &paths(&[".docent/", ".docent/skills/review/SKILL.md"]), DEFAULT_BUDGET);
+        assert!(read.text.contains("`.docent/` holds 1 files:\n- .docent/skills/review/SKILL.md\n"), "{}", read.text);
+        assert_eq!(read.whole, [".docent/skills/review/SKILL.md"]);
+
+        // Reads stop at the project: not its parent's, nor a link out of it.
+        let read = explore_files(dir.path(), &paths(&["../.docent/memory.md", ".docent/../../x"]), DEFAULT_BUDGET);
+        assert!(read.whole.is_empty() && read.text.matches("not read; give a path relative").count() == 2, "{}", read.text);
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            fs::write(outside.path().join("memory.md"), "- secret\n").unwrap();
+            std::os::unix::fs::symlink(outside.path(), dir.path().join(".docent/data")).unwrap();
+            let read = explore_files(dir.path(), &paths(&[".docent/data/memory.md", ".docent/data"]), DEFAULT_BUDGET);
+            assert!(read.whole.is_empty() && !read.text.contains("secret"), "{}", read.text);
+            assert_eq!(read.text.matches("leads outside the project folder").count(), 2, "{}", read.text);
+            assert!(!explore_overview(dir.path()).contains("memory.md"));
+        }
+    }
+
+    #[test]
     fn the_home_folder_and_above_are_listed_only_at_their_top() {
         // `/` holds the home folder, as home does itself: its folders aren't walked.
         let (paths, _) = project_files(Path::new("/"), "");
@@ -3494,3 +3540,4 @@ mod script_kind_tests {
         assert_eq!(script_kind(std::path::Path::new("/no/such/folder")), None);
     }
 }
+
