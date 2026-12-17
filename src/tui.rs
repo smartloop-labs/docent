@@ -6778,16 +6778,11 @@ fn cursor_row(rows: &[(usize, usize)], cursor: usize) -> usize {
     rows.iter().rposition(|(start, _)| *start <= cursor).unwrap_or(0)
 }
 
-/// With no model enabled, which to pick: the one the agent recommends for
-/// this machine's RAM, a reasoning model first since it resolves tool calls
-/// and plans. `None` when one is enabled already.
+/// With no model enabled, which to pick: the one the agent suggests, its
+/// base model's choice for this machine. `None` when one is enabled already
+/// or the agent suggests none.
 fn recommended_pick(models: &[ModelRow]) -> Option<&ModelRow> {
-    let recommended: Vec<&ModelRow> = models.iter().filter(|m| m.recommended && m.accessible).collect();
-    recommended
-        .iter()
-        .find(|m| m.capabilities.split(", ").any(|c| c == "reasoning"))
-        .or(recommended.first())
-        .copied()
+    models.iter().find(|m| m.suggested && m.accessible)
 }
 
 fn model_nudge(models: &[ModelRow]) -> Option<String> {
@@ -9928,6 +9923,7 @@ mod tests {
             cloud: false,
             local: true,
             recommended: false,
+            suggested: false,
             cloud_ready: false,
             size_b: None,
             disk_bytes: None,
@@ -9986,6 +9982,7 @@ mod tests {
             cloud: false,
             local: false,
             recommended: false,
+            suggested: false,
             cloud_ready: false,
             size_b: None,
             disk_bytes: None,
@@ -11090,7 +11087,7 @@ mod tests {
     }
 
     #[test]
-    fn with_no_model_enabled_the_recommended_one_is_named() {
+    fn with_no_model_enabled_the_suggested_one_is_named() {
         let model = |name: &str, caps: &str, recommended, enabled| ModelRow {
             name: name.into(),
             capabilities: caps.into(),
@@ -11103,6 +11100,7 @@ mod tests {
             cloud: false,
             local: false,
             recommended,
+            suggested: false,
             cloud_ready: false,
             size_b: None,
             disk_bytes: None,
@@ -11116,11 +11114,15 @@ mod tests {
             model("small", "general", true, false),
             model("thinker", "general, reasoning", true, false),
         ];
-        let nudge = model_nudge(&list).unwrap();
-        assert!(nudge.contains("Recommended for your system: thinker"), "{}", nudge);
-        let none_recommended = vec![model("big", "general", false, false)];
-        assert_eq!(model_nudge(&none_recommended).as_deref(), Some("No models enabled yet: pick at least one · /models (ctrl+o)"));
-        let enabled = vec![model("big", "general", false, true), model("small", "general", true, false)];
+        // Without the agent's suggestion, no model is named, badges or not.
+        assert_eq!(model_nudge(&list).as_deref(), Some("No models enabled yet: pick at least one · /models (ctrl+o)"));
+        // The one the agent's base model chose is named, badged or not.
+        let mut suggested = list.clone();
+        suggested[0].suggested = true;
+        let nudge = model_nudge(&suggested).unwrap();
+        assert!(nudge.contains("Recommended for your system: big"), "{}", nudge);
+        let mut enabled = suggested.clone();
+        enabled[1].enabled = true;
         assert_eq!(model_nudge(&enabled), None);
     }
 
@@ -11141,6 +11143,7 @@ mod tests {
             cloud: false,
             local: false,
             recommended,
+            suggested: recommended,
             cloud_ready: false,
             size_b: None,
             disk_bytes: None,
@@ -11241,6 +11244,7 @@ mod tests {
             cloud,
             local: !cloud,
             recommended: false,
+            suggested: false,
             cloud_ready: false,
             size_b: None,
             disk_bytes: None,
@@ -11375,6 +11379,7 @@ mod tests {
             cloud: false,
             local: true,
             recommended: false,
+            suggested: false,
             cloud_ready: false,
             size_b: None,
             disk_bytes: disk,
@@ -11407,6 +11412,7 @@ mod tests {
                 cloud: false,
                 local: true,
                 recommended: false,
+                suggested: false,
                 cloud_ready: false,
                 size_b,
                 disk_bytes: None,
@@ -11443,6 +11449,7 @@ mod tests {
             cloud: false,
             local: true,
             recommended: false,
+            suggested: false,
             cloud_ready: false,
             size_b: None,
             disk_bytes: None,
@@ -11491,6 +11498,7 @@ mod tests {
             cloud: true,
             local: true,
             recommended: false,
+            suggested: false,
             cloud_ready: false,
             size_b: None,
             disk_bytes: None,
@@ -11533,6 +11541,7 @@ mod tests {
             cloud: false,
             local: true,
             recommended: false,
+            suggested: false,
             cloud_ready: false,
             size_b: None,
             disk_bytes: None,
@@ -11573,6 +11582,7 @@ mod tests {
             cloud: false,
             local: true,
             recommended: false,
+            suggested: false,
             cloud_ready: false,
             size_b: None,
             disk_bytes: None,
