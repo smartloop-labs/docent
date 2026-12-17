@@ -125,10 +125,12 @@ const NOISE_ENDINGS: [&str; 3] = [".min.js", ".min.css", ".map"];
 /// How a search treats the file or folder `name`.
 pub fn guard(name: &str, is_dir: bool) -> Guard {
     let lower = name.to_lowercase();
+    // A worktree's or a submodule's `.git` is a file, pointing at the
+    // repository: as shut as the folder.
+    if SECRET_DIRS.contains(&lower.as_str()) {
+        return Guard::Secret;
+    }
     if is_dir {
-        if SECRET_DIRS.contains(&lower.as_str()) {
-            return Guard::Secret;
-        }
         if SKIPPED.contains(&name) || NOISE_DIRS.contains(&name) {
             return Guard::Noise;
         }
@@ -2817,6 +2819,9 @@ mod tests {
         for dir in [".git", ".ssh", ".aws"] {
             assert_eq!(guard(dir, true), Guard::Secret, "{}", dir);
         }
+        // A worktree's `.git` is a file.
+        assert_eq!(guard(".git", false), Guard::Secret);
+        assert_eq!(guard(".GIT", false), Guard::Secret);
         for open in [".env.example", "env.rs", "keyboard.rs", "monkey.rs", "credentials.rs", "Cargo.toml"] {
             assert_eq!(guard(open, false), Guard::Open, "{}", open);
         }
