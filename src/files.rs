@@ -106,12 +106,47 @@ pub enum Guard {
 /// are kept.
 const SECRET_DIRS: [&str; 8] = [".git", ".hg", ".svn", ".ssh", ".aws", ".gnupg", ".docker", ".kube"];
 /// Files searched never, by their whole name.
-const SECRET_FILES: [&str; 8] =
-    [".npmrc", ".pypirc", ".netrc", ".git-credentials", ".htpasswd", ".pgpass", "id_rsa", "id_ed25519"];
+const SECRET_FILES: [&str; 17] = [
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    ".git-credentials",
+    ".htpasswd",
+    ".pgpass",
+    ".envrc",
+    ".vault-token",
+    ".s3cfg",
+    ".boto",
+    "kubeconfig",
+    "secrets.yaml",
+    "secrets.yml",
+    "application_default_credentials.json",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+];
+/// SSH keys by how their name starts: `id_dsa`, and the rest of
+/// `SECRET_FILES` named `id_` with their `.pub` and `_sk` forms.
+const KEY_STARTS: [&str; 1] = ["id_dsa"];
 /// Files searched never, by how their name ends.
-const SECRET_ENDINGS: [&str; 9] = [".pem", ".key", ".p12", ".pfx", ".keystore", ".jks", ".tfstate", ".tfstate.backup", ".kdbx"];
-/// Endings of a `.env` file that holds no secrets, only their names.
-const ENV_EXAMPLES: [&str; 4] = [".example", ".sample", ".template", ".dist"];
+const SECRET_ENDINGS: [&str; 13] = [
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".p8",
+    ".ppk",
+    ".keystore",
+    ".jks",
+    ".tfstate",
+    ".tfstate.backup",
+    ".tfvars",
+    ".tfvars.json",
+    ".kdbx",
+];
+/// Endings of a `.env` file that holds no secrets, only their names,
+/// after a `.`, `_` or `-`.
+const ENV_EXAMPLES: [&str; 4] = ["example", "sample", "template", "dist"];
 /// Folders left out of a search besides `SKIPPED`: tools' caches and
 /// state.
 const NOISE_DIRS: [&str; 10] =
@@ -125,20 +160,28 @@ const NOISE_ENDINGS: [&str; 3] = [".min.js", ".min.css", ".map"];
 /// How a search treats the file or folder `name`.
 pub fn guard(name: &str, is_dir: bool) -> Guard {
     let lower = name.to_lowercase();
+    // A worktree's or a submodule's `.git` is a file, pointing at the
+    // repository: as shut as the folder.
+    if SECRET_DIRS.contains(&lower.as_str()) {
+        return Guard::Secret;
+    }
     if is_dir {
-        if SECRET_DIRS.contains(&lower.as_str()) {
-            return Guard::Secret;
-        }
         if SKIPPED.contains(&name) || NOISE_DIRS.contains(&name) {
             return Guard::Noise;
         }
         return Guard::Open;
     }
+    // `.env`, `.env.local`, `.env_dev`, `.env-prod`, `prod.env`: not
+    // `.env.example` or `.env_sample`, nor `.environment.ts`.
+    let example = ENV_EXAMPLES.iter().any(|e| [".", "_", "-"].iter().any(|s| lower.ends_with(&format!("{s}{e}"))));
     let env = lower == ".env"
-        || ((lower.starts_with(".env.") || lower.ends_with(".env")) && !ENV_EXAMPLES.iter().any(|e| lower.ends_with(e)));
+        || ((lower.starts_with(".env.") || lower.starts_with(".env_") || lower.starts_with(".env-") || lower.ends_with(".env"))
+            && !example);
     let key = SECRET_FILES.iter().any(|f| lower == *f || (f.starts_with("id_") && lower.starts_with(f)))
+        || KEY_STARTS.iter().any(|f| lower.starts_with(f))
         || SECRET_ENDINGS.iter().any(|e| lower.ends_with(e))
-        || (lower.starts_with("credentials") && lower.ends_with(".json"));
+        || (lower.starts_with("credentials") && lower.ends_with(".json"))
+        || ((lower.starts_with("service-account") || lower.starts_with("service_account")) && lower.ends_with(".json"));
     if env || key {
         return Guard::Secret;
     }
@@ -2821,13 +2864,60 @@ mod tests {
 
     #[test]
     fn searching_keeps_out_secrets_and_sets_aside_noise() {
-        for secret in [".env", ".env.local", "prod.env", "server.PEM", "id_rsa", "id_ed25519.pub", "credentials-prod.json", ".npmrc"] {
+        for secret in [
+            ".env",
+            ".env.local",
+            ".env_dev",
+            ".env-prod",
+            ".envrc",
+            "prod.env",
+            "server.PEM",
+            "id_rsa",
+            "id_ed25519.pub",
+            "id_ecdsa",
+            "id_ecdsa_sk.pub",
+            "id_dsa",
+            "credentials-prod.json",
+            ".npmrc",
+            "prod.tfvars",
+            "terraform.tfvars.json",
+            "secrets.yaml",
+            "secrets.yml",
+            "putty.ppk",
+            "AuthKey_ABC123.p8",
+            ".vault-token",
+            ".s3cfg",
+            ".boto",
+            "kubeconfig",
+            "application_default_credentials.json",
+            "service-account-prod.json",
+            "service_account.json",
+        ] {
             assert_eq!(guard(secret, false), Guard::Secret, "{}", secret);
         }
         for dir in [".git", ".ssh", ".aws"] {
             assert_eq!(guard(dir, true), Guard::Secret, "{}", dir);
         }
-        for open in [".env.example", "env.rs", "keyboard.rs", "monkey.rs", "credentials.rs", "Cargo.toml"] {
+        // A worktree's `.git` is a file.
+        assert_eq!(guard(".git", false), Guard::Secret);
+        assert_eq!(guard(".GIT", false), Guard::Secret);
+        for open in [
+            ".env.example",
+            ".env_sample",
+            ".env-template",
+            ".environment.ts",
+            "env.rs",
+            "keyboard.rs",
+            "monkey.rs",
+            "credentials.rs",
+            "Cargo.toml",
+            "terraform.tfvars.example",
+            "variables.tf",
+            "secrets.rs",
+            "kubeconfig.go",
+            "service.json",
+            "id_card.rs",
+        ] {
             assert_eq!(guard(open, false), Guard::Open, "{}", open);
         }
         for noise in ["Cargo.lock", "app.min.js", "app.js.map"] {

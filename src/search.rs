@@ -670,9 +670,26 @@ mod tests {
             "config/.aws/credentials",
             ".docker/config.json",
             ".kube/config",
+            ".env_dev",
+            ".env-prod",
+            ".envrc",
+            "id_ecdsa",
+            "infra/prod.tfvars",
+            "deploy/secrets.yaml",
+            "certs/putty.ppk",
+            "certs/AuthKey_X.p8",
+            ".vault-token",
+            ".s3cfg",
+            ".boto",
+            "kubeconfig",
+            "gcloud/application_default_credentials.json",
+            "service-account.json",
         ] {
             write(secret, "API_KEY=hunter2\n");
         }
+        // A worktree's `.git` is a file pointing at the repository.
+        write("worktree/.git", "gitdir: /src/repo/.git/worktrees/w\nAPI_KEY=hunter2\n");
+        write("worktree/main.rs", "fn main() {}\n");
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
@@ -711,6 +728,8 @@ mod tests {
             "certs/tls.KEY", "id_rsa", ".git", ".git/config", "vendor/dep/.git", "vendor/dep/.git/config", "vendor",
             ".ssh", ".ssh/id_rsa", "config", "config/.aws", "config/.aws/credentials", ".docker", ".kube/config",
             ".ENV", "CERTS/SERVER.PEM", "notes.txt", "keys", "keys/id_rsa", "src/fixture.rs", "src/../.env", "../",
+            "worktree", "worktree/.git", ".env_dev", ".envrc", "infra", "infra/prod.tfvars", "deploy/secrets.yaml",
+            "gcloud", "kubeconfig",
         ] {
             calls.push(serde_json::json!({"pattern": "hunter2", "path": path}));
             calls.push(serde_json::json!({"pattern": ".", "path": path, "glob": ["*"]}));
@@ -739,7 +758,9 @@ mod tests {
             "credentials-prod.json", ".npmrc", ".netrc", ".git-credentials", "infra/terraform.tfstate", ".git",
             ".git/config", "vendor/dep/.git/config", ".ssh", ".ssh/id_rsa", "config/.aws", "config/.aws/credentials",
             ".docker/config.json", ".kube/config", ".ENV", "CERTS/SERVER.PEM", "notes.txt", "keys", "keys/id_rsa",
-            "src/fixture.rs", "src/../.env", "../.env",
+            "src/fixture.rs", "src/../.env", "../.env", "worktree/.git", ".env_dev", ".env-prod", ".envrc", "id_ecdsa",
+            "infra/prod.tfvars", "deploy/secrets.yaml", "certs/putty.ppk", "certs/AuthKey_X.p8", ".vault-token", ".s3cfg",
+            ".boto", "kubeconfig", "gcloud/application_default_credentials.json", "service-account.json",
         ]
         .iter()
         .map(|p| p.to_string())
@@ -755,7 +776,7 @@ mod tests {
         let read = files::explore_files(dir.path(), &asked, files::DEFAULT_BUDGET);
         assert!(!read.text.contains("=hunter2"), "{}", read.text);
         // Folders that hold secrets list their names, never their lines.
-        for folder in ["certs", "config", "vendor", "."] {
+        for folder in ["certs", "config", "vendor", "worktree", "infra", "deploy", "gcloud", "."] {
             let read = files::explore_files(dir.path(), &[folder.to_string()], files::DEFAULT_BUDGET);
             assert!(!read.text.contains("=hunter2"), "{}: {}", folder, read.text);
         }
