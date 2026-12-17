@@ -303,6 +303,11 @@ pub fn run(root: &Path, args: &Args, budget: usize) -> Found {
     // Noise is searched when a glob names it; never a secret, nor a
     // repository's history.
     let globbed = overrides.clone();
+    // The project's own `.docent/` is the project's, as `explore` lists it:
+    // its skills, with what its `.gitignore` keeps out of git left out. Not
+    // one in a subfolder, nor in the home folder, where `.docent/` holds
+    // every project's data.
+    let own_docent = shown == "." && crate::docent::refusal(root).is_none();
     let walk = ignore::WalkBuilder::new(&start)
         .require_git(false)
         .hidden(false)
@@ -317,7 +322,8 @@ pub fn run(root: &Path, args: &Args, budget: usize) -> Found {
             match files::guard(&e.file_name().to_string_lossy(), is_dir) {
                 Guard::Open => true,
                 Guard::Secret => false,
-                Guard::Noise => !is_dir && globbed.matched(e.path(), false).is_whitelist(),
+                Guard::Noise if is_dir => own_docent && e.depth() == 1 && e.file_name() == crate::docent::DIR,
+                Guard::Noise => globbed.matched(e.path(), false).is_whitelist(),
             }
         })
         .build();
@@ -785,5 +791,49 @@ mod tests {
         // An example `.env` names the keys and holds none: it's read.
         let read = files::explore_files(dir.path(), &[".env.example".to_string()], files::DEFAULT_BUDGET);
         assert!(read.text.contains("API_KEY="), "{}", read.text);
+    }
+
+    #[test]
+    fn searches_the_projects_own_docent_folder_as_explore_reads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: &str| {
+            let full = dir.path().join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, text).unwrap();
+        };
+        write("main.rs", "fn main() {}\n");
+        write(".docent/skills/review/SKILL.md", "---\nname: review\n---\nRead the diff first.\n");
+        write(".docent/README.md", "What docent keeps here.\n");
+        // What's this machine's is kept out of git, and out of a search.
+        write(".docent/manifest.json", "{\"diff\": \"local\"}\n");
+        write(".docent/.gitignore", "manifest.json\n");
+        // One under a subfolder is no part of this project's own.
+        write("sub/.docent/notes.md", "the diff\n");
+
+        let found = search(dir.path(), r#"{"pattern": "diff"}"#);
+        assert!(found.text.contains(".docent/skills/review/SKILL.md\n4:Read the diff first."), "{}", found.text);
+        assert!(!found.text.contains("manifest.json") && !found.text.contains("sub/.docent"), "{}", found.text);
+        assert_eq!(found.files, 1, "{}", found.text);
+        // As the whole folder, `.` and by its own path alike.
+        for path in [".", "./", ".docent", ".docent/skills"] {
+            let found = search(dir.path(), &format!(r#"{{"pattern": "diff", "path": "{}"}}"#, path));
+            assert!(found.text.contains("SKILL.md\n4:Read the diff first."), "{}: {}", path, found.text);
+            assert!(!found.text.contains("manifest.json"), "{}: {}", path, found.text);
+        }
+        // A subfolder's is still searched when it's asked for.
+        let found = search(dir.path(), r#"{"pattern": "diff", "path": "sub/.docent"}"#);
+        assert!(found.text.contains("sub/.docent/notes.md"), "{}", found.text);
+        // A secret in it stays shut, and a link out of it isn't followed.
+        write(".docent/.env", "API_KEY=hunter2\n");
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            fs::write(outside.path().join("memory.md"), "the diff, API_KEY=hunter2\n").unwrap();
+            std::os::unix::fs::symlink(outside.path(), dir.path().join(".docent/data")).unwrap();
+            let found = search(dir.path(), r#"{"pattern": "diff", "path": ".docent/data"}"#);
+            assert!(found.text.contains("leads outside"), "{}", found.text);
+        }
+        let found = search(dir.path(), r#"{"pattern": "hunter2|diff"}"#);
+        assert!(!found.text.contains("=hunter2") && !found.text.contains("memory.md"), "{}", found.text);
     }
 }
