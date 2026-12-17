@@ -419,7 +419,7 @@ fn setup(list: &mut dyn Steps, steps: &SetupSteps, client: &Client, base_url: &s
     // A plain read that creates the workspace when there isn't one.
     let _ = client.get(format!("{}/v1/models/workspace", base_url)).send();
     match workspace_dir() {
-        Some(workspace) => ensure_embeddings(list, embeddings, &workspace),
+        Some(_) => ensure_embeddings(list, embeddings),
         // The agent fetches it itself the first time it indexes.
         None => {
             list.set_detail(embeddings, "on first index");
@@ -471,8 +471,16 @@ fn workspace_dir() -> Option<PathBuf> {
     None
 }
 
+/// Where SLP keeps every model's weights, embeddings and speech included:
+/// `<home>/models`, shared by all workspaces.  Older agents kept them in
+/// `<home>/<workspace id>/models`; the agent moves them here when it starts.
+pub fn models_dir() -> PathBuf {
+    install_dir().join("models")
+}
+
 /// The workspace SLP is using, as it stands: `config.json`'s workspace id,
-/// or the only UUID-named directory under the home that has a `models/` dir.
+/// or the only UUID-named directory under the home that holds a workspace
+/// (its `workspace.db`, or the `models/` dir older agents kept there).
 pub fn find_workspace() -> Option<PathBuf> {
     let home = install_dir();
     if let Some(id) = fs::read_to_string(home.join("config.json"))
@@ -491,19 +499,19 @@ pub fn find_workspace() -> Option<PathBuf> {
             p.file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.len() == 36 && n.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
-                && p.join("models").is_dir()
+                && (p.join("workspace.db").is_file() || p.join("models").is_dir())
         })
         .collect();
     if candidates.len() == 1 { candidates.into_iter().next() } else { None }
 }
 
-/// Download the embedding GGUF to `<workspace>/models/embeddings/`, where SLP
+/// Download the embedding GGUF to `<home>/models/embeddings/`, where SLP
 /// looks for it (AppSettings.embedding_gguf_file / embedding_gguf_base_url).
 /// Without it the agent downloads it on first index and falls back to TF-IDF
 /// retrieval until then.
-fn ensure_embeddings(list: &mut dyn Steps, step: usize, workspace: &Path) {
+fn ensure_embeddings(list: &mut dyn Steps, step: usize) {
     let (source, file) = embedding_source();
-    let dir = workspace.join("models").join("embeddings");
+    let dir = models_dir().join("embeddings");
     let target = dir.join(&file);
     if is_non_empty_file(&target) {
         list.set_detail(step, "downloaded");

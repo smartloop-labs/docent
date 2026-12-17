@@ -562,8 +562,12 @@ pub struct ModelRow {
     pub cloud: bool,
     /// The model has a local copy to download (the agent's `local` flag).
     pub local: bool,
-    /// Light enough for this machine, as the agent judges by its RAM.
+    /// Recommended for this machine by the agent's base model, told the
+    /// machine's memory and each model's size.
     pub recommended: bool,
+    /// With none enabled, the one model the agent says to pick: its own
+    /// choice for this machine.
+    pub suggested: bool,
     /// Served both ways and the plan (pro) covers the cloud copy: it can
     /// run in the cloud instead of being downloaded (the catalog's `cloud`).
     pub cloud_ready: bool,
@@ -586,7 +590,9 @@ pub struct ModelRow {
 /// The catalog (`/v1/models`) joined with the project's state. A model the
 /// project has never registered is neither downloaded nor enabled for it.
 pub fn model_rows(client: &Client, project_id: &str) -> Result<Vec<ModelRow>, String> {
-    let catalog = request_json(client, format!("{}/models", api_url()), "list models")?;
+    // Named for the project, so its own agent answers: with no model on, it
+    // asks its base model which to recommend and turns that one on for it.
+    let catalog = request_json(client, format!("{}/models?project_id={}", api_url(), project_id), "list models")?;
     let state = project_model_state(client, project_id)?;
     let total_gb = agent_memory_gb(client);
     Ok(catalog
@@ -594,31 +600,8 @@ pub fn model_rows(client: &Client, project_id: &str) -> Result<Vec<ModelRow>, St
         .cloned()
         .unwrap_or_default()
         .iter()
-        .map(|model| {
-            let mut row = model_row(model, state.get(model["name"].as_str().unwrap_or_default()), total_gb);
-            if row.downloaded {
-                row.disk_bytes = model["model_id"].as_str().and_then(model_disk_bytes);
-            }
-            row
-        })
+        .map(|model| model_row(model, state.get(model["name"].as_str().unwrap_or_default()), total_gb))
         .collect())
-}
-
-/// What the files of `model_id` take in the workspace's `models/`, as
-/// Ollama's list shows: only for the agent this CLI runs, on this machine.
-fn model_disk_bytes(model_id: &str) -> Option<u64> {
-    if !is_local() || model_id.is_empty() || model_id.split('/').any(|part| part == "..") {
-        return None;
-    }
-    let dir = framework::find_workspace()?.join("models").join(model_id);
-    let bytes: u64 = std::fs::read_dir(&dir)
-        .ok()?
-        .flatten()
-        .filter_map(|entry| entry.metadata().ok())
-        .filter(|meta| meta.is_file())
-        .map(|meta| meta.len())
-        .sum();
-    (bytes > 0).then_some(bytes)
 }
 
 /// One catalog `model` as a row, with the project's `entry` for it, on a
@@ -650,11 +633,14 @@ pub fn model_row(model: &serde_json::Value, entry: Option<&serde_json::Value>, t
         cloud: remote && (!local || flag("enabled")),
         local,
         recommended: model["recommended"].as_bool().unwrap_or_default(),
+        suggested: model["suggested"].as_bool().unwrap_or_default(),
         cloud_ready: local && model["cloud"].as_bool().unwrap_or_default(),
         cloud_variant: local && model["cloud_variant"].as_bool().unwrap_or_default(),
         fits: fits(model["param_size_b"].as_f64(), total_gb),
         size_b: model["param_size_b"].as_f64().filter(|n| *n > 0.0),
-        disk_bytes: None,
+        // The agent sizes what it downloaded, so a row shows it only as
+        // downloaded: none for a cloud registration of a local model.
+        disk_bytes: entry.and_then(|m| m["disk_bytes"].as_u64()).filter(|_| !(local && remote)),
         thinking: model["thinking"].as_bool(),
         display_name: model["display_name"].as_str().unwrap_or_default().trim().to_string(),
         name,
@@ -1378,6 +1364,17 @@ mod tests {
         let model = serde_json::json!({"name": "minimax-m3", "type": "remote"});
         let row = model_row(&model, Some(&serde_json::json!({"downloaded": true})), 16.0);
         assert!(row.cloud && !row.local && row.downloaded);
+    }
+
+    #[test]
+    fn the_size_on_disk_is_the_agents() {
+        let model = serde_json::json!({"name": "qwen3.5-4b", "type": "local", "local": true});
+        let entry = serde_json::json!({"downloaded": true, "disk_bytes": 2_700_000_000u64});
+        assert_eq!(model_row(&model, Some(&entry), 16.0).disk_bytes, Some(2_700_000_000));
+        let entry = serde_json::json!({"downloaded": true});
+        assert_eq!(model_row(&model, Some(&entry), 16.0).disk_bytes, None, "an older agent doesn't say");
+        let entry = serde_json::json!({"downloaded": true, "type": "remote", "disk_bytes": 1});
+        assert_eq!(model_row(&model, Some(&entry), 16.0).disk_bytes, None, "registered in the cloud");
     }
 
     #[test]
