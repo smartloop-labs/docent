@@ -51,6 +51,8 @@ use crate::progress::{self, Steps, format_duration, format_size};
 use crate::usage::{CreditUsage, SearchUsage};
 use crate::{ModelRow, apidocs, docent, files, framework, lsp, mcp, prerun, skills, summary};
 
+mod auth;
+
 const TICK: Duration = Duration::from_millis(100);
 /// How often the welcome card's agent state is re-read.
 const AGENT_EVERY: Duration = Duration::from_secs(3);
@@ -4620,16 +4622,6 @@ impl App {
         });
     }
 
-    /// Read who's signed in, for the welcome card.
-    fn load_account(&self) {
-        if cfg!(test) {
-            return;
-        }
-        self.spawn(|client, tx| {
-            let _ = tx.send(AppEvent::Account(crate::api::auth::account(&client)));
-        });
-    }
-
     /// Read the project's skills for the hints; without them, `/<skill>`
     /// still reaches the agent, just unhinted.
     fn load_skills(&self) {
@@ -5024,18 +5016,7 @@ impl App {
                 Some("--token") => self.token_entry = true,
                 Some(token) => self.login(token.to_string()),
             },
-            "/logout" => {
-                let project = self.project.clone();
-                self.spawn(move |client, tx| {
-                    let _ = tx.send(match crate::api::auth::logout(&client) {
-                        Ok(()) => AppEvent::Notice("Logged out".to_string()),
-                        Err(e) => AppEvent::Error(e),
-                    });
-                    refresh_models(&client, &tx, project);
-                    send_usage(&client, &tx);
-                    let _ = tx.send(AppEvent::Account(crate::api::auth::account(&client)));
-                })
-            }
+            "/logout" => self.logout(),
             "/quit" | "/exit" | "/q" | "exit" => self.quit = true,
             "/models" => match words.next() {
                 None | Some("list") => self.open_models(),
@@ -5212,41 +5193,6 @@ impl App {
         }
         let next = self.queued.remove(0);
         self.send_prompt(next.input, next.attachments);
-    }
-
-    /// Sign in with `token`, then refresh the models panel: models behind a
-    /// sign-in become available.
-    fn login(&mut self, token: String) {
-        let project = self.project.clone();
-        self.spawn(move |client, tx| {
-            let _ = tx.send(match crate::api::auth::login(&client, &token) {
-                Ok(who) => AppEvent::Notice(who),
-                Err(e) => AppEvent::Error(e),
-            });
-            refresh_models(&client, &tx, project);
-            send_usage(&client, &tx);
-            let _ = tx.send(AppEvent::Account(crate::api::auth::account(&client)));
-        });
-    }
-
-
-    /// Sign in with a code entered on any device's browser, then refresh as
-    /// a token sign-in does.
-    fn device_login(&mut self) {
-        let project = self.project.clone();
-        self.spawn(move |client, tx| {
-            let notify = tx.clone();
-            let result = crate::api::auth::device_login(&client, |code, url| {
-                let _ = notify.send(AppEvent::Notice(format!("To sign in, open {} and confirm the code {}", url, code)));
-            });
-            let _ = tx.send(match result {
-                Ok(who) => AppEvent::Notice(who),
-                Err(e) => AppEvent::Error(e),
-            });
-            refresh_models(&client, &tx, project);
-            send_usage(&client, &tx);
-            let _ = tx.send(AppEvent::Account(crate::api::auth::account(&client)));
-        });
     }
 
     /// The models panel's keys; false for any other, which is typing.
@@ -8356,7 +8302,7 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
-    fn screen(app: &App, width: u16, height: u16) -> String {
+    pub(super) fn screen(app: &App, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
         let buffer = terminal.backend().buffer();
@@ -8381,7 +8327,7 @@ mod tests {
         })
     }
 
-    fn app() -> App {
+    pub(super) fn app() -> App {
         let mut app = App::new(Client::new(), None, None, Some("cli-test".to_string()));
         // A fixed id for the tests, not a session asked back.
         app.resuming = false;
@@ -10508,25 +10454,6 @@ mod tests {
         assert!(text.contains("updated main.rs (+1 −1)"), "{}", text);
         // Unchanged, it isn't reported.
         assert!(!text.contains("same.rs"), "{}", text);
-    }
-
-    #[test]
-    fn login_masks_the_token_and_keeps_it_out_of_history() {
-        let mut app = app();
-        app.phase = Phase::Ready;
-        app.project = Some(("p1".into(), "Default".into()));
-        app.input = "/login --token".into();
-        app.submit();
-        assert!(app.token_entry);
-        app.input = "sl_secret".into();
-        app.cursor = 9;
-        let text = screen(&app, 80, 24);
-        assert!(text.contains("token: •••••••••"), "{}", text);
-        assert!(!text.contains("sl_secret"), "{}", text);
-        assert!(text.contains("[enter] sign in  [esc] cancel"), "{}", text);
-        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(!app.token_entry && app.input.is_empty());
-        assert_eq!(app.history, vec!["/login".to_string()]);
     }
 
     /// A command's `sudo` asks at the prompt, masked: what's typed goes
