@@ -240,6 +240,9 @@ enum AppEvent {
     Agent(Option<String>, Option<crate::AgentState>),
     /// Who's signed in, for the welcome card; `None` when no one is.
     Account(Option<String>),
+    /// The agent's answer to the regular ask of who's signed in, sent at a
+    /// sign-in generation; an error when it couldn't say.
+    AccountChecked(u64, Result<Option<String>, String>),
     /// The MCP servers of this project, by id, for the welcome card.
     Connections(String, Vec<mcp::Server>),
     /// The skills of this project, by id, for the slash-command hints.
@@ -2040,9 +2043,8 @@ struct App {
     /// What the agent is doing, as the welcome card shows it; `None` until
     /// first asked.
     agent: Option<crate::AgentState>,
-    /// Who's signed in, as the welcome card shows it: `None` until known,
-    /// then the account or `None` for signed out.
-    account: Option<Option<String>>,
+    /// Who's signed in, and when the agent was last asked.
+    sign_in: auth::SignIn,
     /// The project's MCP servers, once read: ready, and still connecting.
     connections: Option<(usize, usize)>,
     /// When the agent's state was last asked for; `None` while asking.
@@ -2146,7 +2148,7 @@ impl App {
             hint_at: 0,
             skills: Vec::new(),
             agent: None,
-            account: None,
+            sign_in: auth::SignIn::new(),
             connections: None,
             agent_asked: Some(Instant::now() - AGENT_EVERY),
             search: None,
@@ -2199,6 +2201,7 @@ impl App {
                 _ = tick.tick() => {
                     self.ticks += 1;
                     self.poll_agent();
+                    self.poll_account();
                 }
             }
         }
@@ -3774,7 +3777,8 @@ impl App {
                     *loading = false;
                 }
             }
-            AppEvent::Account(account) => self.account = Some(account),
+            AppEvent::Account(account) => self.sign_in.set(account),
+            AppEvent::AccountChecked(generation, result) => self.account_checked(generation, result),
             AppEvent::Connections(project, servers) => {
                 if self.project.as_ref().is_some_and(|(id, _)| *id == project) {
                     self.connections = Some(connection_counts(&servers));
@@ -5214,7 +5218,7 @@ impl App {
                     return true;
                 };
                 let row = row.clone();
-                let signed_out = self.account == Some(None);
+                let signed_out = self.sign_in.signed_out();
                 match enter_action(&row, signed_out) {
                     EnterAction::Disable => self.disable_model(row.name),
                     EnterAction::Locked => self.entries.push(Entry::Error(if self.search.is_some() {
@@ -5542,7 +5546,7 @@ impl App {
             Some([first, rest @ ..]) => vec![Span::raw(first.clone()), Span::styled(format!(" +{} more", rest.len()), dim())],
         };
         // The plan once the credits are in; the address alone till then.
-        let account = match &self.account {
+        let account = match self.sign_in.account() {
             None => vec![Span::styled("…", dim())],
             Some(Some(who)) => {
                 let mut spans = vec![Span::raw(who.clone())];
@@ -6141,7 +6145,7 @@ impl App {
     /// it can do and a note; one too wide breaks its capabilities and note
     /// onto more lines, under the capabilities.
     fn model_table(&self, list: &[ModelRow], selected: usize, width: usize) -> (Line<'static>, Vec<Line<'static>>, (usize, usize)) {
-        let signed_out = self.account == Some(None);
+        let signed_out = self.sign_in.signed_out();
         // A column kept free for the scrollbar.
         let avail = width.saturating_sub(1);
         let parts: Vec<(String, String, String)> = list.iter().map(model_parts).collect();
@@ -6310,7 +6314,7 @@ impl App {
         };
         let downloading =
             chosen.is_some_and(|m| self.downloads.iter().any(|d| d.model == m.name && !d.finished));
-        let signed_out = self.account == Some(None);
+        let signed_out = self.sign_in.signed_out();
         let block = panel(&models_footer(chosen, downloading, signed_out));
         frame.render_widget(Clear, area);
         let list = match rows {
@@ -10597,7 +10601,7 @@ mod tests {
         app.project = Some(("p1".into(), "qtop".into()));
         app.agent = Some(crate::AgentState { state: "healthy".into(), memory: Some(42), documents: 12, pending: 0 });
         app.connections = Some((2, 0));
-        app.account = Some(Some("you@example.com".into()));
+        app.sign_in.set(Some("you@example.com".into()));
         app.enabled_models = Some(vec!["sl-mini".into()]);
         app.credits = Some(CreditUsage {
             percent_used: Some(24.0), used: None, limit: None, plan: "paid".into(), resets_at: None, requests: 0, tokens: 0,
@@ -11480,7 +11484,7 @@ mod tests {
         let mut app = app();
         app.phase = Phase::Ready;
         app.project = Some(("p1".into(), "Default".into()));
-        app.account = Some(None);
+        app.sign_in.set(None);
         let row = ModelRow {
             name: "qwen3.8-27b".into(),
             capabilities: "general".into(),
@@ -11512,7 +11516,7 @@ mod tests {
         assert!(matches!(app.entries.last(), Some(Entry::Error(e)) if e.contains("/login")));
 
         // Signed in, it's on as before.
-        app.account = Some(Some("me".into()));
+        app.sign_in.set(Some("me".into()));
         let text = screen(&app, 120, 24);
         assert!(!text.contains("sign in to use"), "{}", text);
         assert_eq!(color_of(&app, 120, 24, "qwen3.8-27b"), Some(Color::Green), "{}", text);

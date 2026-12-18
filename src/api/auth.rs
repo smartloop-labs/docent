@@ -8,12 +8,18 @@ use crate::{api_url, error_message, request_json};
 /// Who's signed in: `Name <email>`, or the email alone; `None` when no one
 /// is, or the agent can't say.
 pub fn account(client: &Client) -> Option<String> {
-    let status = request_json(client, format!("{}/auth/status", api_url()), "read sign-in status").ok()?;
+    status(client).ok().flatten()
+}
+
+/// Who's signed in, as [`account`] gives it, or `None` when no one is; an
+/// error when the agent can't say, which isn't the same as signed out.
+pub fn status(client: &Client) -> Result<Option<String>, String> {
+    let status = request_json(client, format!("{}/auth/status", api_url()), "read sign-in status")?;
     let user = &status["user"];
-    user["email"].as_str().map(|email| match user["name"].as_str() {
+    Ok(user["email"].as_str().map(|email| match user["name"].as_str() {
         Some(name) if !name.is_empty() => format!("{} <{}>", name, email),
         _ => email.to_string(),
-    })
+    }))
 }
 
 /// Send `token` to the agent as a developer token, the kind meant for the
