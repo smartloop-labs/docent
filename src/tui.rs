@@ -4626,7 +4626,7 @@ impl App {
             return;
         }
         self.spawn(|client, tx| {
-            let _ = tx.send(AppEvent::Account(crate::account(&client)));
+            let _ = tx.send(AppEvent::Account(crate::api::auth::account(&client)));
         });
     }
 
@@ -5027,13 +5027,13 @@ impl App {
             "/logout" => {
                 let project = self.project.clone();
                 self.spawn(move |client, tx| {
-                    let _ = tx.send(match crate::try_logout(&client) {
+                    let _ = tx.send(match crate::api::auth::logout(&client) {
                         Ok(()) => AppEvent::Notice("Logged out".to_string()),
                         Err(e) => AppEvent::Error(e),
                     });
                     refresh_models(&client, &tx, project);
                     send_usage(&client, &tx);
-                    let _ = tx.send(AppEvent::Account(crate::account(&client)));
+                    let _ = tx.send(AppEvent::Account(crate::api::auth::account(&client)));
                 })
             }
             "/quit" | "/exit" | "/q" | "exit" => self.quit = true,
@@ -5219,13 +5219,13 @@ impl App {
     fn login(&mut self, token: String) {
         let project = self.project.clone();
         self.spawn(move |client, tx| {
-            let _ = tx.send(match crate::try_login(&client, &token) {
+            let _ = tx.send(match crate::api::auth::login(&client, &token) {
                 Ok(who) => AppEvent::Notice(who),
                 Err(e) => AppEvent::Error(e),
             });
             refresh_models(&client, &tx, project);
             send_usage(&client, &tx);
-            let _ = tx.send(AppEvent::Account(crate::account(&client)));
+            let _ = tx.send(AppEvent::Account(crate::api::auth::account(&client)));
         });
     }
 
@@ -5236,7 +5236,7 @@ impl App {
         let project = self.project.clone();
         self.spawn(move |client, tx| {
             let notify = tx.clone();
-            let result = crate::device_login(&client, |code, url| {
+            let result = crate::api::auth::device_login(&client, |code, url| {
                 let _ = notify.send(AppEvent::Notice(format!("To sign in, open {} and confirm the code {}", url, code)));
             });
             let _ = tx.send(match result {
@@ -5245,7 +5245,7 @@ impl App {
             });
             refresh_models(&client, &tx, project);
             send_usage(&client, &tx);
-            let _ = tx.send(AppEvent::Account(crate::account(&client)));
+            let _ = tx.send(AppEvent::Account(crate::api::auth::account(&client)));
         });
     }
 
