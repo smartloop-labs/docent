@@ -24,6 +24,7 @@ mod prerun;
 mod progress;
 mod remote;
 mod sessions;
+mod shellwrite;
 mod skills;
 mod summary;
 mod telemetry;
