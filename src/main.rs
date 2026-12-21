@@ -338,7 +338,9 @@ pub fn try_create_project(client: &Client, name: &str, description: Option<Strin
 }
 
 /// Upload a file for a chat message to reference: the agent turns documents
-/// into markdown and returns the asset's id for `message.attachments`.
+/// into markdown and returns the asset's id for `message.attachments`. A
+/// scanned PDF is read page by page with the vision model, which can take
+/// minutes, so this gets longer than the client's usual 30 seconds.
 pub fn upload_asset(client: &Client, path: &std::path::Path) -> Result<String, String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
     let form = multipart::Form::new()
@@ -347,8 +349,15 @@ pub fn upload_asset(client: &Client, path: &std::path::Path) -> Result<String, S
     let response = client
         .post(format!("{}/assets", api_url()))
         .multipart(form)
+        .timeout(std::time::Duration::from_secs(600))
         .send()
-        .map_err(|e| format!("Failed to upload {}: {}", name, e))?;
+        .map_err(|e| {
+            if e.is_timeout() {
+                format!("Failed to upload {}: the agent took too long to read it", name)
+            } else {
+                format!("Failed to upload {}: {}", name, e)
+            }
+        })?;
     if !response.status().is_success() {
         return Err(error_message(&format!("upload {}", name), response));
     }
