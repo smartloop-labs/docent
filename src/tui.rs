@@ -1531,6 +1531,23 @@ impl Tooling {
                     return c;
                 }
                 match bash_command(&call.name, &call.arguments) {
+                    // A turn whose files are written from the reply changes
+                    // none through the shell: the agent is told to give it
+                    // as an edit block, and the command isn't run.
+                    Ok((command, _))
+                        if let Some(file) = self
+                            .sent
+                            .files_dir
+                            .as_deref()
+                            .and_then(|root| crate::shellwrite::writes(&command, root)) =>
+                    {
+                        crate::telemetry::tool_decision(chat::TOOL_NAME, false, "file_write");
+                        shown.push_str(&format!(
+                            "\n\nAsked to change {} through the shell; told to give it as an edit block\n",
+                            file
+                        ));
+                        c.result = Some(TOOL_WRITES_FILES.replace("{}", &file));
+                    }
                     Ok((command, description)) => {
                         let note = description.map_or_else(String::new, |d| format!("# {}\n", d.replace('\n', " ")));
                         shown.push_str(&format!("\n\n```sh\n{}{}\n```\n", note, command));
@@ -6823,6 +6840,14 @@ const TOOL_KEPT: usize = 6000;
 /// A tool call's result when the user skips its command.
 const TOOL_DECLINED: &str = "The user declined to run this command, so it wasn't run. Don't run it again; go on \
                              without it, or say what you'd need.";
+/// A tool call's result when its command would change a file of the
+/// project (`{}`): files are written from the reply, so it isn't run.
+const TOOL_WRITES_FILES: &str = "Not run: this command changes {} through the shell, and the project's files are \
+                                 changed only from your reply. Give each change to a file that's there as an `edit` \
+                                 block of SEARCH/REPLACE pairs, and a new file whole as a `cat > path <<'EOF'` heredoc \
+                                 in a fenced `sh` block, as the instructions describe. They're written when your reply \
+                                 ends; then the commands in its `sh` blocks run, such as the build or the tests, and \
+                                 their output comes back to you.";
 /// Characters of output the agent gets, from its end.
 const SHELL_KEPT: usize = 8000;
 
@@ -8978,6 +9003,49 @@ mod tests {
         assert!(kept.contains(&format!("…({} characters cut)…", 10_008 - TOOL_KEPT)));
         assert!(kept.chars().count() < TOOL_KEPT + 100);
         assert_eq!(head_tail("héllo wörld", 4), "hé\n…(7 characters cut)…\nld");
+    }
+
+    #[test]
+    fn a_tool_call_that_writes_the_projects_files_is_answered_with_how_to_give_them_and_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/tui.rs"), "const TOOL_KEPT: usize = 6000;\n").unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let mut app = app();
+        app.phase = Phase::Ready;
+        app.project = Some(("p1".into(), "app".into()));
+        let sent = Sent { system: Some("sys".into()), message: "double it".into(), files_dir: Some(dir.path().to_path_buf()), ..Default::default() };
+        app.tooling = Some(Tooling { sent, ..Default::default() });
+        app.entries.push(Entry::Reply(Reply::default()));
+        app.turn = Some(Turn {
+            started: Instant::now(),
+            task: runtime.spawn(async {}),
+            entry: app.entries.len() - 1,
+            tokens: 0,
+            activity: None,
+            files_dir: Some(dir.path().to_path_buf()),
+            whole: Vec::new(),
+            calls: Vec::new(),
+        });
+        // What Qwen4-35B called to change a file, with a read beside it.
+        let script = "python3 - <<'EOF'\np='src/tui.rs'\ns=open(p).read().replace('6000', '12000')\nopen(p,'w').write(s)\nEOF";
+        let calls = vec![
+            chat::ToolCall { id: "call_1".into(), name: "bash".into(), arguments: serde_json::json!({"command": script}).to_string() },
+            chat::ToolCall { id: "call_2".into(), name: "bash".into(), arguments: r#"{"command":"grep -n TOOL_KEPT src/tui.rs"}"#.into() },
+        ];
+        app.apply(AppEvent::Chat(ChatEvent::ToolCalls(calls)));
+        app.apply(AppEvent::TurnDone(Ok(TurnStats { tokens: 1, elapsed: Duration::from_secs(1), cut_off: false })));
+        // Only the read is asked about; the write is answered at once.
+        assert!(matches!(app.entries.last(), Some(Entry::Ask(_, c)) if c == &["grep -n TOOL_KEPT src/tui.rs"]));
+        let tooling = app.tooling.as_ref().unwrap();
+        let result = tooling.calls[0].result.as_deref().expect("answered at once");
+        assert!(result.starts_with("Not run: this command changes src/tui.rs through the shell"), "{result}");
+        assert!(result.contains("`edit`"), "{result}");
+        assert!(tooling.calls[0].command.is_none());
+        let Some(Entry::Reply(shown)) = app.entries.iter().rev().find(|e| matches!(e, Entry::Reply(_))) else { panic!() };
+        assert!(shown.text.contains("Asked to change src/tui.rs through the shell"), "{}", shown.text);
+        assert_eq!(std::fs::read_to_string(dir.path().join("src/tui.rs")).unwrap(), "const TOOL_KEPT: usize = 6000;\n");
     }
 
     #[test]
