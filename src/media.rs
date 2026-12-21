@@ -558,6 +558,16 @@ fn pages_of(text: &str) -> Vec<String> {
 fn extract(full: &Path, first: usize, last: Option<usize>) -> Result<Extracted, Unread> {
     let mut tried = Vec::new();
     if let Some(mut command) = program("pdftotext") {
+        // Counted first: `pdftotext` refuses a first page past the last as
+        // a command-line error, which would read as a PDF it couldn't read
+        // rather than a page it doesn't have.
+        let total: Option<usize> = program("pdfinfo").and_then(|mut info| run_command(info.arg(full))).and_then(|ran| {
+            let text = String::from_utf8_lossy(&ran.out).into_owned();
+            text.lines().find_map(|l| l.strip_prefix("Pages:")?.trim().parse().ok())
+        });
+        if total.is_some_and(|total| first > total) {
+            return Ok(Extracted { pages: Vec::new(), total, with: "pdftotext" });
+        }
         command.args(["-layout", "-enc", "UTF-8", "-f", &first.to_string()]);
         if let Some(last) = last {
             command.args(["-l", &last.to_string()]);
@@ -565,10 +575,6 @@ fn extract(full: &Path, first: usize, last: Option<usize>) -> Result<Extracted, 
         command.arg(full).arg("-");
         match run_command(&mut command) {
             Some(ran) if ran.ok => {
-                let total = program("pdfinfo").and_then(|mut info| run_command(info.arg(full))).and_then(|ran| {
-                    let text = String::from_utf8_lossy(&ran.out).into_owned();
-                    text.lines().find_map(|l| l.strip_prefix("Pages:")?.trim().parse().ok())
-                });
                 return Ok(Extracted { pages: pages_of(&String::from_utf8_lossy(&ran.out)), total, with: "pdftotext" });
             }
             Some(ran) => tried.push(format!("pdftotext: {}", said(&ran))),
