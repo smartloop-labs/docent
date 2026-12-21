@@ -25,8 +25,22 @@ use crate::progress::{Checklist, Steps, format_size};
 pub const VERSION: &str = smartloop::VERSION;
 const DEFAULT_PORT: u16 = 38540;
 const DEFAULT_DOWNLOAD_URL: &str = "https://dl.smartloop.ai";
-/// Embedding GGUF SLP loads for document search (AppSettings.embedding_gguf_file).
-const EMBEDDING_FILE: &str = "bge-m3-Q4_K_M.gguf";
+/// The base (decision) model this build sets the agent up with:
+/// `DOCENT_BASE_MODEL` in `.cargo/config.toml`, compiled in. `None` leaves
+/// the agent's own default.
+pub const BASE_MODEL: Option<&str> = option_env!("DOCENT_BASE_MODEL");
+/// Embedding GGUF SLP loads for document search (AppSettings.embedding_gguf_file):
+/// `DOCENT_EMBEDDING_MODEL` in `.cargo/config.toml`, compiled in.
+const EMBEDDING_FILE: &str = match option_env!("DOCENT_EMBEDDING_MODEL") {
+    Some(file) => file,
+    None => "bge-m3-Q4_K_M.gguf",
+};
+
+/// The base model the agent is set up with: `SLP_API_BASE_MODEL_NAME`, else
+/// this build's.
+pub fn base_model() -> Option<String> {
+    std::env::var("SLP_API_BASE_MODEL_NAME").ok().filter(|m| !m.is_empty()).or_else(|| BASE_MODEL.map(str::to_string))
+}
 const START_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long `docent agent stop` waits for a graceful exit before killing.
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -296,13 +310,76 @@ pub fn prepare(list: &mut dyn Steps, client: &Client, base_url: &str, local: boo
     if needs_setup(client, base_url) {
         let steps = queued.unwrap_or_else(|| queue_setup(list));
         setup(list, &steps, client, base_url);
-    } else if let Some(steps) = queued {
-        for step in steps.all() {
-            list.set_detail(step, "ready");
-            list.done(step);
+    } else {
+        if let Some(steps) = queued {
+            for step in steps.all() {
+                list.set_detail(step, "ready");
+                list.done(step);
+            }
         }
+        ensure_models(list, client, base_url);
     }
     Ok(())
+}
+
+/// On a start with the workspace set up: the models this build names, put in
+/// `<home>/models` when they aren't there (an upgrade that names a new one,
+/// or one removed since). Steps show only when there is something to fetch.
+fn ensure_models(list: &mut dyn Steps, client: &Client, base_url: &str) {
+    ensure_models_in(&models_dir(), list, client, base_url);
+}
+
+fn ensure_models_in(models: &Path, list: &mut dyn Steps, client: &Client, base_url: &str) {
+    let (_, file) = embedding_source();
+    if !is_non_empty_file(&models.join("embeddings").join(&file)) {
+        let step = list.add("Embeddings");
+        ensure_embeddings(list, step);
+    }
+    let Some(model) = base_model() else { return };
+    // Its state is the project's: the agent's own project, else the first.
+    let Some(project) = home_project(client, base_url) else { return };
+    let downloaded = client
+        .get(format!("{}/v1/projects/{}/models", base_url, project))
+        .send()
+        .ok()
+        .and_then(|r| r.json::<serde_json::Value>().ok())
+        .and_then(|rows| {
+            rows.as_array()?
+                .iter()
+                .find(|m| m["model_name"].as_str() == Some(model.as_str()))
+                .and_then(|m| m["downloaded"].as_bool())
+        })
+        .unwrap_or(false);
+    if downloaded {
+        return;
+    }
+    let step = list.add(&format!("Base model {}", model));
+    list.start(step);
+    stream_progress(
+        base_url,
+        "/v1/init",
+        serde_json::json!({ "model_name": model, "project_id": project }),
+        list,
+        step,
+        &|status| match status {
+            "downloading" => Stage::Start(step),
+            "download_complete" => Stage::Done(step),
+            "model_ready" => Stage::Present(step),
+            _ => Stage::Other,
+        },
+    );
+    list.done(step);
+}
+
+/// The agent's system project (general_chat), else its first one.
+fn home_project(client: &Client, base_url: &str) -> Option<String> {
+    let projects: serde_json::Value = client.get(format!("{}/v1/projects", base_url)).send().ok()?.json().ok()?;
+    let list = projects["projects"].as_array()?;
+    list.iter()
+        .find(|p| p["system"].as_bool() == Some(true))
+        .or_else(|| list.first())
+        .and_then(|p| p["id"].as_str())
+        .map(str::to_string)
 }
 
 /// Stop the agent as a step on `list`, saying why in `reason`.
@@ -745,6 +822,16 @@ fn launch(list: &mut dyn Steps, step: usize, client: &Client) {
     // A file left by an agent that didn't stop cleanly would point at a dead
     // port; the new agent writes its own once it binds.
     let _ = fs::remove_file(port_path());
+    // The models this build names (.cargo/config.toml), unless the
+    // environment names its own.
+    if std::env::var_os("SLP_API_BASE_MODEL_NAME").is_none()
+        && let Some(model) = BASE_MODEL
+    {
+        cmd.env("SLP_API_BASE_MODEL_NAME", model);
+    }
+    if std::env::var_os("SLP_EMBEDDING_GGUF_FILE").is_none() {
+        cmd.env("SLP_EMBEDDING_GGUF_FILE", EMBEDDING_FILE);
+    }
     cmd.env("SLP_HOME", &home)
         .current_dir(&home)
         .stdin(Stdio::null())
@@ -1196,5 +1283,91 @@ mod tests {
         assert_eq!(fs::read(&dest).unwrap(), body);
         assert_eq!(server.join().unwrap(), vec![None, Some(body.len() / 2)]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A stand-in agent answering every request from `routes` (path prefix
+    /// to JSON body, SSE for `/v1/init`), recording what was asked.
+    fn fake_agent(routes: Vec<(&'static str, &'static str)>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                std::io::Read::read_exact(&mut reader, &mut vec![0; length]).unwrap();
+                let target = first.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+                log.lock().unwrap().push(target.clone());
+                let path = target.split(' ').nth(1).unwrap_or_default();
+                let body = routes.iter().find(|(p, _)| path.starts_with(p)).map(|(_, b)| *b).unwrap_or("{}");
+                let kind = if path.starts_with("/v1/init") { "text/event-stream" } else { "application/json" };
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", kind, body.len());
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(body.as_bytes()).unwrap();
+            }
+        });
+        (base, seen)
+    }
+
+    fn models_with_embeddings() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("embeddings")).unwrap();
+        fs::write(dir.path().join("embeddings").join(embedding_source().1), b"gguf").unwrap();
+        dir
+    }
+
+    /// .cargo/config.toml names the models this build sets the agent up with.
+    #[test]
+    fn the_build_names_its_base_and_embedding_models() {
+        assert_eq!(BASE_MODEL, Some("sl-mini"));
+        assert_eq!(EMBEDDING_FILE, "bge-m3-Q4_K_M.gguf");
+    }
+
+    /// Both models already there: nothing to fetch, and no step shows.
+    #[test]
+    fn models_already_there_add_no_steps() {
+        let models = models_with_embeddings();
+        let (base, seen) = fake_agent(vec![
+            ("/v1/projects/p1/models", r#"[{"model_name":"sl-mini","downloaded":true}]"#),
+            ("/v1/projects", r#"{"projects":[{"id":"p1","system":true}]}"#),
+        ]);
+        let mut list = Recorded::default();
+        ensure_models_in(models.path(), &mut list, &Client::new(), &base);
+        assert_eq!(list.count, 0);
+        assert!(!seen.lock().unwrap().iter().any(|r| r.contains("/v1/init")));
+    }
+
+    /// The base model missing from the models dir: /v1/init fetches it for
+    /// the agent's own project, as one step.
+    #[test]
+    fn a_missing_base_model_is_fetched() {
+        if std::env::var_os("SLP_API_BASE_MODEL_NAME").is_some() {
+            return;
+        }
+        let models = models_with_embeddings();
+        let (base, seen) = fake_agent(vec![
+            ("/v1/projects/p1/models", r#"[{"model_name":"sl-mini","downloaded":false}]"#),
+            ("/v1/projects", r#"{"projects":[{"id":"p0"},{"id":"p1","system":true}]}"#),
+            ("/v1/init", "data: {\"status\": \"downloading\"}\n\ndata: {\"status\": \"download_complete\"}\n\n"),
+        ]);
+        let mut list = Recorded::default();
+        ensure_models_in(models.path(), &mut list, &Client::new(), &base);
+        assert_eq!(list.count, 1);
+        assert!(list.done.contains(&0));
+        assert!(seen.lock().unwrap().iter().any(|r| r == "POST /v1/init"));
     }
 }
