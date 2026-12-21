@@ -4461,6 +4461,28 @@ impl App {
     /// session, and the agent's checks and projects again, as at a start.
     fn choose_workspace(&mut self, ws: Option<crate::workspaces::Workspace>) {
         self.overlay = Overlay::None;
+        // A workspace naming no models takes this Docent's
+        // (.cargo/config.toml), so its sandbox matches the agent here.
+        let ws = match ws {
+            Some(w) if w.no_models() => match crate::workspaces::adopt_models(&self.client, &w) {
+                Ok(saved) => {
+                    let (base, embedding) = (saved.base_model.clone(), saved.embedding_model.clone());
+                    let note = if w.status.is_some() { " from its next sandbox (t5m down, then up)" } else { "" };
+                    self.entries.push(Entry::Notice(format!(
+                        "Workspace {} now uses {} and embeddings {}{note}",
+                        saved.name,
+                        base.as_deref().unwrap_or("slp's default model"),
+                        embedding.as_deref().unwrap_or("slp's default"),
+                    )));
+                    Some(saved)
+                }
+                Err(e) => {
+                    self.entries.push(Entry::Error(format!("Could not store the models on workspace {}: {e}", w.name)));
+                    Some(w)
+                }
+            },
+            other => other,
+        };
         let current = crate::workspaces::current();
         let done = match &ws {
             Some(ws) if current.as_deref() == Some(ws.name.as_str()) => {
@@ -6626,6 +6648,10 @@ impl App {
                 let mut rest = vec![Span::styled(format!("{status:<10}"), Style::new().fg(color))];
                 if !w.description.is_empty() {
                     rest.push(Span::styled(w.description.clone(), dim()));
+                }
+                if let Some(model) = &w.base_model {
+                    let gap = if w.description.is_empty() { "" } else { "  " };
+                    rest.push(Span::styled(format!("{gap}[{model}]"), dim()));
                 }
                 row(i, &w.name, state, rest)
             })
@@ -11075,17 +11101,22 @@ mod tests {
             url: Some(format!("https://{name}.smartloop.ai")),
             url_ready: ready,
             status: status.map(str::to_string),
+            base_model: None,
+            embedding_model: None,
         };
+        // One that names its own models shows its base model.
+        let mut demo = ws("demo", false, None, false, "");
+        demo.base_model = Some("qwen3.5-9b".into());
         app.input = "/workspace".into();
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(app.overlay, Overlay::Workspaces { rows: None, .. }));
         app.apply(AppEvent::Workspaces(Ok(vec![
             ws("research", true, Some("running"), true, "Long runs"),
-            ws("demo", false, None, false, ""),
+            demo,
         ])));
         let text = screen(&app, 100, 30);
         assert!(text.contains("research      default     running   Long runs"), "{}", text);
-        assert!(text.contains("demo                      stopped"), "{}", text);
+        assert!(text.contains("demo                      stopped   [qwen3.5-9b]"), "{}", text);
         // Not in a workspace yet: this machine is current, and selected.
         assert!(text.contains("› This machine  ✓ current"), "{}", text);
         assert!(text.contains("[enter] use"), "{}", text);

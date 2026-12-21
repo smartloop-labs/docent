@@ -36,6 +36,12 @@ const EMBEDDING_FILE: &str = match option_env!("DOCENT_EMBEDDING_MODEL") {
     None => "bge-m3-Q4_K_M.gguf",
 };
 
+/// The embedding GGUF the agent is set up with: `SLP_EMBEDDING_GGUF_FILE`,
+/// else this build's.
+pub fn embedding_model() -> String {
+    embedding_source().1
+}
+
 /// The base model the agent is set up with: `SLP_API_BASE_MODEL_NAME`, else
 /// this build's.
 pub fn base_model() -> Option<String> {

@@ -233,14 +233,28 @@ pub fn fetch_credits(client: &Client) -> Option<CreditUsage> {
 /// A reply from the platform under the account's token (see
 /// [`platform_status`]): the JSON, else why not, worded for the user.
 pub fn platform_get(client: &Client, path: &str) -> Result<serde_json::Value, String> {
+    platform_call(client, reqwest::Method::GET, path, None)
+}
+
+/// PATCH `body` to a platform route under the account's token.
+pub fn platform_patch(client: &Client, path: &str, body: serde_json::Value) -> Result<serde_json::Value, String> {
+    platform_call(client, reqwest::Method::PATCH, path, Some(body))
+}
+
+fn platform_call(
+    client: &Client,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
     let Some(token) = stored_token() else {
         return Err("Sign in first: /login".to_string());
     };
-    let answer = match status(client, &token, path) {
+    let answer = match send(client, &token, method.clone(), path, body.as_ref()) {
         Err(401) => {
             let _ = client.get(format!("{}/auth/status", crate::api_url())).timeout(TIMEOUT).send();
             match stored_token() {
-                Some(token) => status(client, &token, path),
+                Some(token) => send(client, &token, method, path, body.as_ref()),
                 None => Err(401),
             }
         }
@@ -270,12 +284,21 @@ fn platform_status(client: &Client, path: &str) -> Option<serde_json::Value> {
 }
 
 fn status(client: &Client, token: &str, path: &str) -> Result<serde_json::Value, u16> {
-    let response = client
-        .get(format!("{}{}", platform_url(), path))
-        .bearer_auth(token)
-        .timeout(TIMEOUT)
-        .send()
-        .map_err(|_| 0u16)?;
+    send(client, token, reqwest::Method::GET, path, None)
+}
+
+fn send(
+    client: &Client,
+    token: &str,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, u16> {
+    let mut request = client.request(method, format!("{}{}", platform_url(), path)).bearer_auth(token).timeout(TIMEOUT);
+    if let Some(body) = body {
+        request = request.json(body);
+    }
+    let response = request.send().map_err(|_| 0u16)?;
     if !response.status().is_success() {
         return Err(response.status().as_u16());
     }

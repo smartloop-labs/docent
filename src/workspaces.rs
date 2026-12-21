@@ -18,6 +18,10 @@ pub struct Workspace {
     pub url_ready: bool,
     /// Its sandbox: `running`, `pending`, `paused`, `failed`, or `None` for none.
     pub status: Option<String>,
+    /// The base (decision) model its sandbox uses; `None` for slp's default.
+    pub base_model: Option<String>,
+    /// The embedding GGUF its sandbox uses; `None` for slp's default.
+    pub embedding_model: Option<String>,
 }
 
 impl Workspace {
@@ -31,7 +35,14 @@ impl Workspace {
             url: text("url").filter(|u| !u.is_empty()),
             url_ready: v["url_ready"].as_bool().unwrap_or(false),
             status: text("status"),
+            base_model: text("base_model").filter(|m| !m.is_empty()),
+            embedding_model: text("embedding_model").filter(|m| !m.is_empty()),
         })
+    }
+
+    /// Names no models of its own: slp's defaults.
+    pub fn no_models(&self) -> bool {
+        self.base_model.is_none() && self.embedding_model.is_none()
     }
 
     /// Its agent can be talked to now: running, at an address that answers.
@@ -54,6 +65,25 @@ impl Workspace {
 pub fn fetch(client: &Client) -> Result<Vec<Workspace>, String> {
     let reply = crate::usage::platform_get(client, "/v1/workspaces")?;
     Ok(reply["workspaces"].as_array().map(|list| list.iter().filter_map(Workspace::from_json).collect()).unwrap_or_default())
+}
+
+/// The models this Docent sets its agent up with (`.cargo/config.toml`, or
+/// the environment): base model, embedding GGUF.
+pub fn our_models() -> (Option<String>, String) {
+    (crate::framework::base_model(), crate::framework::embedding_model())
+}
+
+/// Store this Docent's models on `ws` when it names none, so its sandbox
+/// sets up with the same ones as the agent here. The workspace as it is
+/// then; a workspace that names its own is left as it is.
+pub fn adopt_models(client: &Client, ws: &Workspace) -> Result<Workspace, String> {
+    if !ws.no_models() {
+        return Ok(ws.clone());
+    }
+    let (base, embedding) = our_models();
+    let body = serde_json::json!({ "base_model": base, "embedding_model": embedding });
+    let reply = crate::usage::platform_patch(client, &format!("/v1/workspaces/{}", ws.id), body)?;
+    Workspace::from_json(&reply["workspace"]).ok_or_else(|| "smartloop answered without the workspace".to_string())
 }
 
 /// The workspace this CLI talks to now, by name, when `/workspace` chose it.
@@ -83,5 +113,41 @@ mod tests {
         assert_eq!(idle.description, "");
         assert!(idle.why_not().contains("t5m up -w demo"));
         assert_eq!(Workspace::from_json(&serde_json::json!({"name": "x"})), None);
+    }
+
+    #[test]
+    fn reads_the_models_a_workspace_names() {
+        let v = serde_json::json!({
+            "id": "w1", "name": "big", "base_model": "qwen3.5-9b", "embedding_model": null,
+        });
+        let ws = Workspace::from_json(&v).unwrap();
+        assert_eq!(ws.base_model.as_deref(), Some("qwen3.5-9b"));
+        assert_eq!(ws.embedding_model, None);
+        assert!(!ws.no_models());
+        // Older replies without the fields: slp's defaults.
+        let old = Workspace::from_json(&serde_json::json!({"id": "w2", "name": "a"})).unwrap();
+        assert!(old.no_models());
+    }
+
+    /// A workspace that names its own models keeps them: nothing is sent.
+    #[test]
+    fn a_workspace_with_its_own_models_keeps_them() {
+        let ws = Workspace::from_json(&serde_json::json!({
+            "id": "w1", "name": "big", "embedding_model": "bge-m3-Q8_0.gguf",
+        }))
+        .unwrap();
+        let kept = adopt_models(&Client::new(), &ws).unwrap();
+        assert_eq!(kept, ws);
+    }
+
+    #[test]
+    fn ours_are_the_builds_unless_the_environment_names_others() {
+        let (base, embedding) = our_models();
+        if std::env::var_os("SLP_API_BASE_MODEL_NAME").is_none() {
+            assert_eq!(base.as_deref(), Some("sl-mini"));
+        }
+        if std::env::var_os("SLP_EMBEDDING_GGUF_FILE").is_none() {
+            assert_eq!(embedding, "bge-m3-Q4_K_M.gguf");
+        }
     }
 }
