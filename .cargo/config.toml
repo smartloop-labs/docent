@@ -2,3 +2,15 @@
 # public, so a fresh clone builds with no credentials.
 [registries.smartloop]
 index = "sparse+https://dl.smartloop.ai/crates/"
+
+# The models this build of Docent sets its local agent up with, compiled in
+# (option_env!). Setup puts each in <home>/models (~/.smartloop/models) when
+# it isn't there yet, on a first install and on every later start, so an
+# upgrade that names a new one fetches it. SLP_API_BASE_MODEL_NAME and
+# SLP_EMBEDDING_GGUF_FILE in the environment still win.
+[env]
+# The base (decision) model: the agent's default_model, which /v1/bootstrap
+# fetches and loads.
+DOCENT_BASE_MODEL = "sl-mini"
+# The embedding GGUF document search loads, from dl.smartloop.ai/embeddings/.
+DOCENT_EMBEDDING_MODEL = "bge-m3-Q4_K_M.gguf"

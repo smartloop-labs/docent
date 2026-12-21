@@ -72,6 +72,20 @@ the active download's bar in Smartloop pink:
 A step without a bar shows its elapsed time once it runs past a couple of
 seconds, and it ends with `✓ Setup complete in 1min 12s`.
 
+Which two models those are is set at build time in `.cargo/config.toml`:
+
+```toml
+[env]
+DOCENT_BASE_MODEL = "sl-mini"                  # the decision model
+DOCENT_EMBEDDING_MODEL = "bge-m3-Q4_K_M.gguf"  # document search
+```
+
+Docent starts its agent with them, and on every later start it checks
+`~/.smartloop/models`: one missing (a build that names a new one, or a file
+removed since) is downloaded then, as an `Embeddings` or `Base model` step.
+`SLP_API_BASE_MODEL_NAME` and `SLP_EMBEDDING_GGUF_FILE` in the environment
+still win.
+
 When stderr isn't a terminal, each step prints one line as it finishes
 instead. Enabling a model with `/models` shows the same checklist for its
 download.
@@ -142,6 +156,8 @@ On exit it prints the session id, to resume with `docent -s <session-id>` (or `-
 | `/project <name>` | switch to a project by its name or ID |
 | `/project new <name>` | create a project and switch to it |
 | `/project import <zip>` | import an exported project and switch to it |
+| `/workspace` | your smartloop cloud workspaces (made with `t5m workspace new`, started with `t5m up -w <name>`) and this machine: pick one to talk to its agent at its own `https://<hash>.smartloop.ai`, in a new session; kept for the next run |
+| `/workspace <name>` | switch to a workspace by its name or ID; `/workspace local` back to this machine's agent |
 | `/status` | account, model, agent and versions |
 | `/usage` | credits used this month (cloud models and web search) |
 | `/upgrade` | Pro or Plus plan: more credits a month |

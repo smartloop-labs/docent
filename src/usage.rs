@@ -230,6 +230,44 @@ pub fn fetch_credits(client: &Client) -> Option<CreditUsage> {
     CreditUsage::from_quota(&response.json().ok()?)
 }
 
+/// A reply from the platform under the account's token (see
+/// [`platform_status`]): the JSON, else why not, worded for the user.
+pub fn platform_get(client: &Client, path: &str) -> Result<serde_json::Value, String> {
+    platform_call(client, reqwest::Method::GET, path, None)
+}
+
+/// PATCH `body` to a platform route under the account's token.
+pub fn platform_patch(client: &Client, path: &str, body: serde_json::Value) -> Result<serde_json::Value, String> {
+    platform_call(client, reqwest::Method::PATCH, path, Some(body))
+}
+
+fn platform_call(
+    client: &Client,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let Some(token) = stored_token() else {
+        return Err("Sign in first: /login".to_string());
+    };
+    let answer = match send(client, &token, method.clone(), path, body.as_ref()) {
+        Err(401) => {
+            let _ = client.get(format!("{}/auth/status", crate::api_url())).timeout(TIMEOUT).send();
+            match stored_token() {
+                Some(token) => send(client, &token, method, path, body.as_ref()),
+                None => Err(401),
+            }
+        }
+        answer => answer,
+    };
+    answer.map_err(|code| match code {
+        0 => "smartloop didn't answer; try again".to_string(),
+        401 => "Your sign-in has expired: /login".to_string(),
+        403 => "Workspaces aren't open to your account yet".to_string(),
+        code => format!("smartloop answered {code}"),
+    })
+}
+
 /// A status reply from the platform under the agent's token, had again
 /// with a fresh one after a 401.
 fn platform_status(client: &Client, path: &str) -> Option<serde_json::Value> {
@@ -246,20 +284,36 @@ fn platform_status(client: &Client, path: &str) -> Option<serde_json::Value> {
 }
 
 fn status(client: &Client, token: &str, path: &str) -> Result<serde_json::Value, u16> {
-    let response = client
-        .get(format!("{}{}", platform_url(), path))
-        .bearer_auth(token)
-        .timeout(TIMEOUT)
-        .send()
-        .map_err(|_| 0u16)?;
+    send(client, token, reqwest::Method::GET, path, None)
+}
+
+fn send(
+    client: &Client,
+    token: &str,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, u16> {
+    let mut request = client.request(method, format!("{}{}", platform_url(), path)).bearer_auth(token).timeout(TIMEOUT);
+    if let Some(body) = body {
+        request = request.json(body);
+    }
+    let response = request.send().map_err(|_| 0u16)?;
     if !response.status().is_success() {
         return Err(response.status().as_u16());
     }
     response.json().map_err(|_| 0)
 }
 
-/// The token the agent would send: its access token, else a developer token.
+/// The token the agent would send: its access token, else a developer token;
+/// without the agent signed in on this machine, t5m's sign-in.
 fn stored_token() -> Option<String> {
+    agent_token()
+        .or_else(|| std::env::var("SLP_DEVELOPER_TOKEN").ok().filter(|t| !t.is_empty()))
+        .or_else(t5m_token)
+}
+
+fn agent_token() -> Option<String> {
     let home = crate::framework::install_dir();
     let key = std::fs::read_to_string(home.join(".key")).ok()?;
     let sealed = std::fs::read_to_string(home.join(".credentials")).ok()?;
@@ -269,7 +323,15 @@ fn stored_token() -> Option<String> {
         .iter()
         .find_map(|k| creds[k].as_str().filter(|t| !t.is_empty()))
         .map(str::to_string)
-        .or_else(|| std::env::var("SLP_DEVELOPER_TOKEN").ok().filter(|t| !t.is_empty()))
+}
+
+/// t5m's access token (`~/.config/tapetum/auth.json`, `TAPETUM_STATE_DIR`).
+fn t5m_token() -> Option<String> {
+    let dir = std::env::var_os("TAPETUM_STATE_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| Some(std::path::PathBuf::from(std::env::var_os("HOME")?).join(".config").join("tapetum")))?;
+    let auth: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("auth.json")).ok()?).ok()?;
+    auth["access_token"].as_str().filter(|t| !t.is_empty()).map(str::to_string)
 }
 
 /// The day of an ISO timestamp (`2026-10-01T…`), as days since 1970-01-01.
