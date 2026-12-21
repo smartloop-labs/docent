@@ -209,6 +209,8 @@ enum AppEvent {
     Setup(StepEvent),
     SetupDone(Result<(), String>),
     Projects(Result<Vec<serde_json::Value>, String>),
+    /// The account's workspaces, for `/workspace`.
+    Workspaces(Result<Vec<crate::workspaces::Workspace>, String>),
     /// Chat in this project from now on: one just created, imported, or
     /// named with `/project <name>`.
     SwitchProject(Project),
@@ -1312,6 +1314,8 @@ enum Overlay {
     /// `deleting` once ctrl+d has asked to delete the selected one, until
     /// it's pressed again.
     Projects { rows: Option<Result<Vec<Project>, String>>, selected: usize, deleting: bool },
+    /// `/workspace`: the account's workspaces, then this machine.
+    Workspaces { rows: Option<Result<Vec<crate::workspaces::Workspace>, String>>, selected: usize },
     Help,
     /// `/status`: rows fill in once the agent answers.
     Status(Option<Vec<(String, String)>>),
@@ -1888,6 +1892,8 @@ struct App {
     setup: StepList,
     project: Option<(String, String)>,
     wanted_project: Option<String>,
+    /// `/workspace <name>`: switch to it once the list is in.
+    wanted_workspace: Option<String>,
     session: String,
     pending_prompt: Option<String>,
     entries: Vec<Entry>,
@@ -2080,6 +2086,7 @@ impl App {
             setup: StepList::new(),
             project: None,
             wanted_project: project,
+            wanted_workspace: None,
             session: session.unwrap_or_else(chat::new_session_id),
             pending_prompt: prompt.filter(|p| !p.trim().is_empty()),
             entries: Vec::new(),
@@ -3561,6 +3568,7 @@ impl App {
             }
             AppEvent::SetupDone(Err(e)) => self.setup.failure = Some(e),
             AppEvent::Projects(result) => self.projects_loaded(result),
+            AppEvent::Workspaces(result) => self.workspaces_loaded(result),
             AppEvent::SwitchProject(project) => self.switch_project((project.id, project.name)),
             AppEvent::Models(result) => {
                 if let Ok(list) = &result {
@@ -4270,6 +4278,7 @@ impl App {
             Overlay::Models { .. } => self.key_models(key),
             Overlay::Mcp { .. } => self.key_mcp(key),
             Overlay::Projects { .. } => self.key_projects(key),
+            Overlay::Workspaces { .. } => self.key_workspaces(key),
             Overlay::Jobs { .. } => self.key_jobs(key),
             // `x` stops the run shown while it goes.
             Overlay::Shell(id) if key.code == KeyCode::Char('x') => {
@@ -4403,6 +4412,113 @@ impl App {
         }
         self.overlay = Overlay::Projects { rows: None, selected: 0, deleting: false };
         self.load_projects();
+    }
+
+    /// `/workspace`: the list to pick from; `/workspace <name>` switches to
+    /// it once the list is in (`local` or `this` for this machine).
+    fn open_workspaces(&mut self, name: Option<String>) {
+        if std::env::var("SMARTLOOP_API_URL").is_ok() {
+            return self.entries.push(Entry::Error("SMARTLOOP_API_URL names the agent; unset it to choose a workspace".into()));
+        }
+        if let Some(name) = name {
+            if ["local", "this", "machine"].contains(&name.to_lowercase().as_str()) {
+                return self.choose_workspace(None);
+            }
+            self.wanted_workspace = Some(name);
+        } else {
+            self.overlay = Overlay::Workspaces { rows: None, selected: 0 };
+        }
+        self.load_workspaces();
+    }
+
+    fn load_workspaces(&self) {
+        self.spawn(|client, tx| {
+            let _ = tx.send(AppEvent::Workspaces(crate::workspaces::fetch(&client)));
+        });
+    }
+
+    /// The list is in: switch to the one asked for by name, or show it with
+    /// the current one (else this machine's row) selected.
+    fn workspaces_loaded(&mut self, result: Result<Vec<crate::workspaces::Workspace>, String>) {
+        if let Some(wanted) = self.wanted_workspace.take() {
+            return match result {
+                Ok(list) => match list.into_iter().find(|w| w.name.eq_ignore_ascii_case(&wanted) || w.id == wanted) {
+                    Some(ws) => self.choose_workspace(Some(ws)),
+                    None => self.entries.push(Entry::Error(format!("No workspace {wanted}; /workspace lists yours"))),
+                },
+                Err(e) => self.entries.push(Entry::Error(e)),
+            };
+        }
+        let Overlay::Workspaces { rows, selected } = &mut self.overlay else { return };
+        if let Ok(list) = &result {
+            let current = crate::workspaces::current();
+            *selected = list.iter().position(|w| Some(&w.name) == current.as_ref()).unwrap_or(list.len());
+        }
+        *rows = Some(result);
+    }
+
+    /// Talk to `ws`'s agent (None: this machine's) from now on: a new
+    /// session, and the agent's checks and projects again, as at a start.
+    fn choose_workspace(&mut self, ws: Option<crate::workspaces::Workspace>) {
+        self.overlay = Overlay::None;
+        let current = crate::workspaces::current();
+        let done = match &ws {
+            Some(ws) if current.as_deref() == Some(ws.name.as_str()) => {
+                return self.entries.push(Entry::Notice(format!("Already in workspace {}", ws.name)));
+            }
+            Some(ws) if !ws.usable() => return self.entries.push(Entry::Error(ws.why_not())),
+            Some(ws) => crate::remote::use_workspace(&ws.name, ws.url.as_deref().unwrap_or_default()),
+            None if crate::remote::get().is_none() => {
+                return self.entries.push(Entry::Notice("Already on this machine's agent".into()));
+            }
+            None => crate::remote::use_local(),
+        };
+        if let Err(e) = done {
+            return self.entries.push(Entry::Error(format!("Could not switch: {e}")));
+        }
+        self.stop_turn();
+        self.entries.clear();
+        self.attachments.clear();
+        self.session = chat::new_session_id();
+        self.scroll_back = 0;
+        self.window = None;
+        self.enabled_models = None;
+        self.models_checked = false;
+        self.skills.clear();
+        self.connections = None;
+        self.agent = None;
+        // Its projects are that agent's: the folder's is looked up there.
+        self.project = None;
+        self.entries.push(Entry::Notice(match &ws {
+            Some(ws) => format!("Switched to workspace {} ({})", ws.name, ws.url.as_deref().unwrap_or_default()),
+            None => "Switched to this machine's agent".to_string(),
+        }));
+        self.phase = Phase::Setup;
+        self.setup = StepList::new();
+        self.start_setup();
+    }
+
+    /// The workspaces panel's keys; false for any other, which is typing.
+    fn key_workspaces(&mut self, key: KeyEvent) -> bool {
+        let Overlay::Workspaces { rows, selected } = &mut self.overlay else { return false };
+        let list = rows.as_ref().and_then(|r| r.as_ref().ok());
+        let count = list.map_or(0, Vec::len);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.overlay = Overlay::None,
+            KeyCode::Up => *selected = selected.saturating_sub(1),
+            KeyCode::Down => *selected = (*selected + 1).min(count),
+            KeyCode::Char('r') if ctrl => {
+                *rows = None;
+                self.load_workspaces();
+            }
+            KeyCode::Enter if list.is_some() => {
+                let chosen = list.and_then(|l| l.get(*selected)).cloned();
+                self.choose_workspace(chosen);
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Ask for the new project's name in the prompt, as `/project new `.
@@ -5070,6 +5186,10 @@ impl App {
                     Some(_) => self.find_project(input.split_once(' ').map_or("", |(_, name)| name).trim().to_string()),
                 }
             }
+            "/workspace" | "/workspaces" => match words.next() {
+                None | Some("list") => self.open_workspaces(None),
+                Some(name) => self.open_workspaces(Some(name.to_string())),
+            },
             "/tasks" => self.open_jobs(),
             "/help" | "/?" => self.overlay = Overlay::Help,
             "/status" => self.open_status(),
@@ -5417,6 +5537,7 @@ impl App {
             Overlay::Models { rows, selected } => self.draw_models(frame, footer, rows, *selected),
             Overlay::Mcp { rows, selected } => self.draw_mcp(frame, footer, rows, *selected),
             Overlay::Projects { rows, selected, deleting } => self.draw_projects(frame, footer, rows, *selected, *deleting),
+            Overlay::Workspaces { rows, selected } => self.draw_workspaces(frame, footer, rows, *selected),
             Overlay::Help => {
                 let block = panel(&bar_hints(&[("esc", "close")]));
                 frame.render_widget(Paragraph::new(help_lines()).block(block), footer);
@@ -5479,6 +5600,8 @@ impl App {
             Overlay::Mcp { .. } => 1,
             Overlay::Projects { rows: Some(Ok(list)), .. } => list.len() + 2,
             Overlay::Projects { .. } => 1,
+            Overlay::Workspaces { rows: Some(Ok(list)), .. } => list.len() + 1,
+            Overlay::Workspaces { .. } => 1,
             Overlay::Help => help_lines().len(),
             Overlay::Status(rows) => self.status_panel_lines(rows).len(),
             Overlay::Usage { loading } => self.usage_panel_lines(*loading).len(),
@@ -6451,6 +6574,67 @@ impl App {
 
     /// The projects to switch to, the one in use marked, each with its
     /// description; "+ New project" and "+ Import project" last.
+    fn draw_workspaces(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        rows: &Option<Result<Vec<crate::workspaces::Workspace>, String>>,
+        selected: usize,
+    ) {
+        let block = panel(&bar_hints(&[("↑↓", "select"), ("enter", "use"), ("ctrl+r", "refresh"), ("esc", "close")]));
+        frame.render_widget(Clear, area);
+        let list = match rows {
+            None => return frame.render_widget(Paragraph::new(format!(" Loading workspaces {}", self.spinner())).block(block), area),
+            Some(Err(e)) => return frame.render_widget(Paragraph::new(format!(" {e}")).block(block).wrap(Wrap { trim: false }), area),
+            Some(Ok(list)) => list,
+        };
+        let current = crate::workspaces::current();
+        let on_local = crate::remote::get().is_none();
+        let name_width = list.iter().map(|w| w.name.chars().count()).max().unwrap_or(0).clamp(12, 40) + 2;
+        let row = |i: usize, name: &str, state: Span<'static>, rest: Vec<Span<'static>>| {
+            let chosen = i == selected;
+            let mut spans = vec![
+                Span::styled(if chosen { "› " } else { "  " }, Style::new().fg(accent()).bold()),
+                Span::styled(
+                    format!("{:<w$}", truncate(name, name_width - 2), w = name_width),
+                    if chosen { Style::new().fg(accent()).bold() } else { Style::new() },
+                ),
+            ];
+            let state_width = state.width();
+            spans.push(state);
+            spans.push(Span::raw(" ".repeat(12usize.saturating_sub(state_width))));
+            spans.extend(rest);
+            Line::from(spans)
+        };
+        let mut lines: Vec<Line> = list
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let state = if current.as_deref() == Some(w.name.as_str()) {
+                    Span::styled("✓ current", Style::new().fg(Color::Green))
+                } else if w.default {
+                    Span::styled("default", dim())
+                } else {
+                    Span::raw("")
+                };
+                let (status, color) = match w.status.as_deref() {
+                    Some("running") if w.url_ready => ("running", Color::Green),
+                    Some("running") | Some("pending") => ("starting", Color::Yellow),
+                    Some(other) => (other, Color::Yellow),
+                    None => ("stopped", Color::DarkGray),
+                };
+                let mut rest = vec![Span::styled(format!("{status:<10}"), Style::new().fg(color))];
+                if !w.description.is_empty() {
+                    rest.push(Span::styled(w.description.clone(), dim()));
+                }
+                row(i, &w.name, state, rest)
+            })
+            .collect();
+        let state = if on_local { Span::styled("✓ current", Style::new().fg(Color::Green)) } else { Span::raw("") };
+        lines.push(row(list.len(), "This machine", state, vec![Span::styled("the agent on this computer", dim())]));
+        frame.render_widget(Paragraph::new(lines).block(block), area);
+    }
+
     fn draw_projects(
         &self,
         frame: &mut Frame,
@@ -7859,13 +8043,14 @@ fn is_document(path: &std::path::Path) -> bool {
 
 /// The slash commands, for hints as they're typed.
 /// `/exit` and `/q` also quit, but aren't hinted.
-const COMMANDS: [(&str, &str); 13] = [
+const COMMANDS: [(&str, &str); 14] = [
     ("/help", "shortcuts and commands"),
     ("/login", "sign in with a code (--token to paste one)"),
     ("/logout", "log out"),
     ("/models", "enable, disable and download models"),
     ("/mcp", "MCP servers; /mcp add <url> to connect one"),
     ("/project", "switch, create, import and delete projects"),
+    ("/workspace", "talk to one of your cloud workspaces, or this machine"),
     ("/status", "account, model, agent and versions"),
     ("/memory", "what docent was asked to remember here; /memory clear forgets it"),
     ("/tasks", "the commands still running: pick one to see its output or stop it"),
@@ -7878,7 +8063,7 @@ const COMMANDS: [(&str, &str); 13] = [
 /// Whether `command` is one of the CLI's own, aliases included.
 fn is_command(command: &str) -> bool {
     let command = command.to_lowercase();
-    COMMANDS.iter().any(|(name, _)| *name == command) || ["/exit", "/q", "/projects", "/?"].contains(&command.as_str())
+    COMMANDS.iter().any(|(name, _)| *name == command) || ["/exit", "/q", "/projects", "/workspaces", "/?"].contains(&command.as_str())
 }
 
 /// A skill name as the agent compares it: lowercase, without spaces,
@@ -7952,6 +8137,7 @@ fn help_lines() -> Vec<Line<'static>> {
         ("/memory clear", "forget it all"),
         ("/models <name> caps <list|auto>", "set a model's capabilities here, over the catalog's"),
         ("/models <name> thinking on|off", "reasoning first, or a sooner answer (ctrl+t in /models)"),
+        ("/workspace [name]", "talk to a cloud workspace's agent, or this machine's"),
         ("/status", "account, model, agent and versions"),
         ("/login", "sign in with a code (--token to paste one)"),
         ("/logout", "log out"),
@@ -10878,6 +11064,56 @@ mod tests {
     }
 
     #[test]
+    fn workspace_lists_the_accounts_workspaces_and_this_machine() {
+        let mut app = app();
+        app.phase = Phase::Ready;
+        let ws = |name: &str, default, status: Option<&str>, ready, description: &str| crate::workspaces::Workspace {
+            id: format!("id-{name}"),
+            name: name.into(),
+            description: description.into(),
+            default,
+            url: Some(format!("https://{name}.smartloop.ai")),
+            url_ready: ready,
+            status: status.map(str::to_string),
+        };
+        app.input = "/workspace".into();
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Overlay::Workspaces { rows: None, .. }));
+        app.apply(AppEvent::Workspaces(Ok(vec![
+            ws("research", true, Some("running"), true, "Long runs"),
+            ws("demo", false, None, false, ""),
+        ])));
+        let text = screen(&app, 100, 30);
+        assert!(text.contains("research      default     running   Long runs"), "{}", text);
+        assert!(text.contains("demo                      stopped"), "{}", text);
+        // Not in a workspace yet: this machine is current, and selected.
+        assert!(text.contains("› This machine  ✓ current"), "{}", text);
+        assert!(text.contains("[enter] use"), "{}", text);
+
+        // A workspace that isn't running says how to start it, and nothing switches.
+        app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Overlay::None));
+        assert!(screen(&app, 100, 30).contains("start it with: t5m up -w demo"));
+        assert!(crate::remote::get().is_none());
+
+        // By name: an unknown one is said so; this machine is where it is.
+        app.input = "/workspace nope".into();
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.apply(AppEvent::Workspaces(Ok(vec![ws("research", true, Some("running"), true, "")])));
+        assert!(screen(&app, 100, 30).contains("No workspace nope"));
+        app.input = "/workspace local".into();
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(screen(&app, 100, 30).contains("Already on this machine's agent"));
+
+        // Without a sign-in the panel says so.
+        app.input = "/workspace".into();
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.apply(AppEvent::Workspaces(Err("Sign in first: /login".into())));
+        assert!(screen(&app, 100, 30).contains("Sign in first: /login"));
+    }
+
+    #[test]
     fn dragging_selects_and_copies_the_text() {
         let mut app = app();
         app.phase = Phase::Ready;
@@ -11960,7 +12196,7 @@ mod tests {
         assert_eq!(names, ["/mcp", "/Meeting_Notes", "/memory", "/models", "/morning"]);
         app.input = "/".into();
         let names: Vec<String> = app.command_hints().into_iter().map(|(name, _)| name).collect();
-        assert_eq!(names.last().map(String::as_str), Some("/usage"));
+        assert_eq!(names.last().map(String::as_str), Some("/workspace"));
         assert!(names.windows(2).all(|w| w[0].to_lowercase() <= w[1].to_lowercase()), "{:?}", names);
         assert!(!app.command_hints().iter().any(|(_, what)| what.contains("shadowed")));
         app.input = "/mor".into();

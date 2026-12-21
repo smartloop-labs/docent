@@ -142,6 +142,8 @@ On exit it prints the session id, to resume with `docent -s <session-id>` (or `-
 | `/project <name>` | switch to a project by its name or ID |
 | `/project new <name>` | create a project and switch to it |
 | `/project import <zip>` | import an exported project and switch to it |
+| `/workspace` | your smartloop cloud workspaces (made with `t5m workspace new`, started with `t5m up -w <name>`) and this machine: pick one to talk to its agent at its own `https://<hash>.smartloop.ai`, in a new session; kept for the next run |
+| `/workspace <name>` | switch to a workspace by its name or ID; `/workspace local` back to this machine's agent |
 | `/status` | account, model, agent and versions |
 | `/usage` | credits used this month (cloud models and web search) |
 | `/upgrade` | Pro or Plus plan: more credits a month |

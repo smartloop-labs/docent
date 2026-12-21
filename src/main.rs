@@ -31,6 +31,7 @@ mod telemetry;
 mod tui;
 mod update;
 mod usage;
+mod workspaces;
 
 /// The Docent wordmark: `--help` and the setup checklist (the welcome card
 /// shows the lantern alone).
@@ -207,7 +208,7 @@ enum AgentCommands {
 pub fn base_url() -> String {
     let base = std::env::var("SMARTLOOP_API_URL")
         .ok()
-        .or_else(|| remote::get().map(|r| r.url.clone()))
+        .or_else(|| remote::get().map(|r| r.url))
         .unwrap_or_else(|| format!("http://localhost:{}", framework::port()));
     base.trim_end_matches('/').to_string()
 }
