@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use reqwest::blocking::Client;
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::{App, AppEvent, Phase, refresh_models, send_usage};
+use super::{App, AppEvent, Entry, Phase, refresh_models, send_usage};
 use crate::api::auth;
 
 /// How often the agent is asked who's signed in.
@@ -95,10 +95,18 @@ impl App {
     }
 
     /// Take the agent's answer to `poll_account`. Signed in or out
-    /// elsewhere, the models and usage are read again as they are after a
-    /// sign-in here.
+    /// elsewhere, it says so, and the models and usage are read again as
+    /// they are after a sign-in here. Where it happened isn't known: another
+    /// docent, the app, or the agent dropping an expired token.
     pub(super) fn account_checked(&mut self, generation: u64, result: Result<Option<String>, String>) {
-        if !self.sign_in.checked(generation, result) || cfg!(test) {
+        if !self.sign_in.checked(generation, result) {
+            return;
+        }
+        self.entries.push(Entry::Notice(match self.sign_in.account() {
+            Some(Some(who)) => format!("Logged in as {}", who),
+            _ => "Logged out · /login to sign in again".to_string(),
+        }));
+        if cfg!(test) {
             return;
         }
         let project = self.project.clone();
@@ -177,7 +185,7 @@ mod tests {
 
     use super::SignIn;
     use crate::tui::tests::{app, screen};
-    use crate::tui::{AppEvent, Phase};
+    use crate::tui::{AppEvent, Entry, Phase};
 
     /// A sign-in state whose account is already known as `account`.
     fn known(account: Option<&str>) -> SignIn {
@@ -259,6 +267,41 @@ mod tests {
         let generation = app.sign_in.generation;
         app.apply(AppEvent::AccountChecked(generation, Ok(Some("you@example.com".into()))));
         assert!(screen(&app, 100, 30).contains("you@example.com"));
+    }
+
+    /// The notices `app` has shown, in order.
+    fn notices(app: &crate::tui::App) -> Vec<String> {
+        app.entries
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Notice(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn signing_in_or_out_elsewhere_says_so() {
+        let mut app = app();
+        app.phase = Phase::Ready;
+        app.apply(AppEvent::Account(None));
+        let generation = app.sign_in.generation;
+        app.apply(AppEvent::AccountChecked(generation, Ok(Some("Ann <ann@example.com>".into()))));
+        app.apply(AppEvent::AccountChecked(generation, Ok(Some("Ann <ann@example.com>".into()))));
+        app.apply(AppEvent::AccountChecked(generation, Ok(None)));
+        assert_eq!(
+            notices(&app),
+            vec!["Logged in as Ann <ann@example.com>".to_string(), "Logged out · /login to sign in again".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_first_answer_and_an_agent_that_cant_say_stay_quiet() {
+        let mut app = app();
+        app.phase = Phase::Ready;
+        app.apply(AppEvent::AccountChecked(0, Ok(Some("me".into()))));
+        app.apply(AppEvent::AccountChecked(0, Err("Failed to read sign-in status".into())));
+        assert!(notices(&app).is_empty(), "{:?}", notices(&app));
     }
 
     #[test]
