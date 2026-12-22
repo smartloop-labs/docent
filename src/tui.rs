@@ -2386,9 +2386,8 @@ impl App {
         self.model_labels.get(name).cloned().unwrap_or_else(|| name.to_string())
     }
 
-    /// Download `name` and enable it, or with `cloud`, run it in the cloud
-    /// instead.
-    fn enable_model(&mut self, name: String, cloud: bool) {
+    /// Enable `name`, downloading it first if need be.
+    fn enable_model(&mut self, name: String, download: bool) {
         let Some((project, _)) = self.project.clone() else { return };
         let label = self.model_label(&name);
         if self.downloads.iter().any(|d| d.model == name && !d.finished) {
@@ -2397,10 +2396,10 @@ impl App {
         let id = self.downloads.len();
         self.downloads.push(Download { model: name.clone(), list: StepList::new(), finished: false, cancelling: false });
         // Said in the conversation; its progress is in /models.
-        self.entries.push(Entry::Notice(if cloud { format!("Enabling {} in the cloud", label) } else { format!("Downloading {}", label) }));
+        self.entries.push(Entry::Notice(format!("{} {}", if download { "Downloading" } else { "Enabling" }, label)));
         self.spawn(move |client, tx| {
             let mut list = Remote::new(tx.clone(), move |e| AppEvent::Download(id, e));
-            crate::enable_steps(&mut list, &client, &project, &name, cloud);
+            crate::enable_steps(&mut list, &client, &project, &name);
             let _ = tx.send(AppEvent::DownloadDone(id));
             let _ = tx.send(AppEvent::Notice(format!("{} enabled", label)));
         });
@@ -5226,7 +5225,7 @@ impl App {
                     } else {
                         format!("{} needs a sign-in; /login first", row.label())
                     })),
-                    EnterAction::Enable(cloud) => self.enable_model(row.name, cloud),
+                    EnterAction::Enable => self.enable_model(row.name, false),
                     // Enter never downloads: a model is fetched only when
                     // asked for with ctrl+d.
                     EnterAction::NeedsDownload => {
@@ -5237,13 +5236,11 @@ impl App {
                 }
             }
             KeyCode::Char('d') if ctrl => {
-                // Download the local copy (and enable it). One too big for
-                // this machine with a cloud copy isn't offered as a
-                // download: Enter runs it in the cloud.
+                // Download the local copy (and enable it).
                 if let Some(row) = rows.as_ref().and_then(|r| r.as_ref().ok()).and_then(|r| r.get(*selected)).cloned()
                     && can_download(&row)
                 {
-                    self.enable_model(row.name, false);
+                    self.enable_model(row.name, true);
                 }
             }
             KeyCode::Char('x') if ctrl => {
@@ -6141,7 +6138,7 @@ impl App {
     /// the selected one marked, each with its state and what it can do.
     /// The models panel's table for `width` columns: its header, the rows'
     /// lines, and the first and last line of the `selected` model's row. A
-    /// row has the name (☁ when it can run in the cloud), size, state, what
+    /// row has the name, size, state, what
     /// it can do and a note; one too wide breaks its capabilities and note
     /// onto more lines, under the capabilities.
     fn model_table(&self, list: &[ModelRow], selected: usize, width: usize) -> (Line<'static>, Vec<Line<'static>>, (usize, usize)) {
@@ -6150,14 +6147,11 @@ impl App {
         let avail = width.saturating_sub(1);
         let parts: Vec<(String, String, String)> = list.iter().map(model_parts).collect();
         let caps = |m: &ModelRow| capability_icons(&m.capabilities);
-        // ☁: it can also run in the cloud. A cloud-only one says "cloud"
-        // in its Size instead.
-        let name = |m: &ModelRow, n: &str| if both_ways(m) { format!("{} ☁", n) } else { n.to_string() };
         let col = |items: &mut dyn Iterator<Item = usize>, title: &str| items.max().unwrap_or(0).max(title.chars().count()) + 2;
-        let name_w = col(&mut list.iter().zip(&parts).map(|(m, p)| name(m, &p.1).chars().count()), "Model");
+        let name_w = col(&mut parts.iter().map(|p| p.1.chars().count()), "Model");
         let size_w = col(&mut parts.iter().map(|p| p.2.chars().count()), "Params");
         // On disk, as Ollama lists it, or for one not down yet, about what
-        // it would take; "cloud" for a model only there.
+        // it would take; blank for a model with nothing to download.
         let disk = |m: &ModelRow| model_disk_size(m).unwrap_or_default();
         let disk_w = if list.iter().any(|m| model_disk_size(m).is_some()) { col(&mut list.iter().map(|m| disk(m).chars().count()), "Size") } else { 0 };
         let caps_w = col(&mut list.iter().map(|m| caps(m).chars().count()), "Caps");
@@ -6192,7 +6186,7 @@ impl App {
             }
             let downloading = self.downloads.iter().find(|d| d.model == m.name && !d.finished);
             // Its local copy: ● on disk, ↓ still to download; none for a
-            // model only in the cloud.
+            // model with nothing to download.
             let icon = if downloading.is_some() {
                 Span::styled("↓ ", Style::new().fg(accent()))
             } else if !m.local {
@@ -6205,7 +6199,7 @@ impl App {
             let mut spans = vec![
                 Span::styled(if chosen { "› " } else { "  " }, Style::new().fg(accent()).bold()),
                 icon,
-                Span::styled(pad(&name(m, label), name_w), look),
+                Span::styled(pad(label, name_w), look),
                 Span::styled(pad(size, size_w), look.remove_modifier(Modifier::BOLD)),
                 Span::styled(pad(&disk(m), disk_w), dim()),
             ];
@@ -6225,8 +6219,6 @@ impl App {
             } else if locked(m, signed_out) {
                 // Signed in but still locked: the plan, not the sign-in, is what's missing.
                 Some(((if self.search.is_some() { "pro plan" } else { "sign in to use" }).to_string(), Style::new().fg(Color::Yellow)))
-            } else if cloud_instead(m) && !m.enabled {
-                Some(("too big here: runs in cloud".to_string(), dim()))
             } else if m.local && !m.fits && !m.downloaded && !(m.enabled && m.cloud) {
                 Some(("too big".to_string(), Style::new().fg(Color::Yellow)))
             } else if m.local && m.recommended && !m.enabled {
@@ -7955,33 +7947,19 @@ fn locked(m: &ModelRow, signed_out: bool) -> bool {
     !m.accessible || (signed_out && m.cloud)
 }
 
-/// Whether `m` runs both ways: a local copy to download and a cloud copy
-/// to run there, in one row of the models panel.
-fn both_ways(m: &ModelRow) -> bool {
-    m.local && (m.cloud_ready || m.cloud || m.cloud_variant)
-}
-
-/// Whether the plan covers running `m` in the cloud: a both-ways model whose
-/// cloud copy is covered or already on there.
-fn cloud_covered(m: &ModelRow) -> bool {
-    m.cloud_ready || m.cloud
-}
-
 /// What Enter does to the selected model in the models panel.
 #[derive(Debug, PartialEq)]
 enum EnterAction {
     Disable,
     /// Locked by the plan or a sign-in.
     Locked,
-    /// Turn it on, with `true` in the cloud instead of the local copy.
-    Enable(bool),
+    Enable,
     /// Nothing to turn on until ctrl+d downloads it.
     NeedsDownload,
 }
 
-/// Enter turns a model off when it's on; otherwise on as it can run: a
-/// cloud model as it is, a downloaded one here, and one served both ways
-/// in the cloud. It never downloads: ctrl+d does.
+/// Enter turns a model off when it's on; otherwise on when there's
+/// nothing to download first. It never downloads: ctrl+d does.
 fn enter_action(m: &ModelRow, signed_out: bool) -> EnterAction {
     if m.enabled && !(signed_out && m.cloud) {
         // Always allowed, even for a model the plan no longer covers.
@@ -7989,26 +7967,24 @@ fn enter_action(m: &ModelRow, signed_out: bool) -> EnterAction {
     } else if locked(m, signed_out) {
         EnterAction::Locked
     } else if !m.local || m.downloaded {
-        EnterAction::Enable(false)
-    } else if both_ways(m) && cloud_covered(m) {
-        if signed_out { EnterAction::Locked } else { EnterAction::Enable(true) }
+        EnterAction::Enable
     } else {
         EnterAction::NeedsDownload
     }
 }
 
 /// Whether ctrl+d downloads `m`'s local copy (and turns it on): one not
-/// downloaded yet, unless it's too big here and runs in the cloud instead.
+/// downloaded yet.
 fn can_download(m: &ModelRow) -> bool {
-    downloadable(m) && m.local && m.accessible && !cloud_instead(m)
+    downloadable(m) && m.local && m.accessible
 }
 
 /// The models panel's entries: one per model, grouped by family (Qwen,
 /// Gemma, …) in the order the family's best entry comes, a family with a
-/// model recommended for this machine first and cloud-only ones last; in a
+/// model recommended for this machine first and ones with no local copy last; in a
 /// family, by version then size. The selection indexes this list.
 fn panel_models(list: Vec<ModelRow>) -> Vec<ModelRow> {
-    let rank = |m: &ModelRow| (!m.local, !m.recommended, !m.fits && !m.downloaded && !cloud_covered(m));
+    let rank = |m: &ModelRow| (!m.local, !m.recommended, !m.fits && !m.downloaded);
     let mut families: Vec<(String, (bool, bool, bool))> = Vec::new();
     for m in &list {
         let family = model_parts(m).0.to_lowercase();
@@ -8062,16 +8038,16 @@ fn model_parts(m: &ModelRow) -> (String, String, String) {
 const BYTES_PER_PARAM: f64 = 0.6;
 
 /// What `m` takes on disk: measured once downloaded, else guessed from its
-/// parameters and marked `~`; "cloud" for a model with no local copy.
+/// parameters and marked `~`; `None` for a model with no local copy.
 fn model_disk_size(m: &ModelRow) -> Option<String> {
     if !m.local {
-        return Some("cloud".to_string());
+        return None;
     }
     if let Some(bytes) = m.disk_bytes {
         return Some(format_size(bytes));
     }
     // A guess, so whole numbers only.
-    let mb = m.size_b.filter(|_| m.local)? * 1e9 * BYTES_PER_PARAM / (1024.0 * 1024.0);
+    let mb = m.size_b? * 1e9 * BYTES_PER_PARAM / (1024.0 * 1024.0);
     Some(if mb >= 1024.0 { format!("~{:.0} GB", mb / 1024.0) } else { format!("~{:.0} MB", mb) })
 }
 
@@ -8095,7 +8071,7 @@ fn capability_icons(capabilities: &str) -> String {
 }
 
 /// What the models panel's icons mean, under its list: the capabilities,
-/// then the download state (☁ needs no key), item by item onto as many lines
+/// then the download state, item by item onto as many lines
 /// as `width` takes.
 fn model_key(width: usize) -> Vec<Line<'static>> {
     let mut items: Vec<(&str, &str)> = CAPABILITY_ICONS.iter().map(|(icon, _, name)| (*icon, *name)).collect();
@@ -8144,12 +8120,6 @@ fn format_params(size_b: f64) -> String {
     if size_b >= 1000.0 { format!("{}T", short(size_b / 1000.0)) } else { format!("{}B", short(size_b)) }
 }
 
-/// Whether `m` is too big for this machine but the plan covers its cloud
-/// copy, so it's offered there, not as a download.
-fn cloud_instead(m: &ModelRow) -> bool {
-    m.local && !m.fits && !m.cloud && !m.downloaded && m.cloud_ready
-}
-
 /// The model list's footer: the keys that apply to the selected model.
 /// Enter turns it on or off and never downloads; ctrl+d downloads a model's
 /// local copy (and turns it on).  While it downloads, ctrl+x cancels it.
@@ -8160,8 +8130,7 @@ fn models_footer(selected: Option<&ModelRow>, downloading: bool, signed_out: boo
         Some(m) => {
             match enter_action(m, signed_out) {
                 EnterAction::Disable => keys.push(("enter", "disable")),
-                EnterAction::Enable(true) => keys.push(("enter", "enable in cloud")),
-                EnterAction::Enable(false) => keys.push(("enter", "enable")),
+                EnterAction::Enable => keys.push(("enter", "enable")),
                 EnterAction::Locked | EnterAction::NeedsDownload => {}
             }
             if can_download(m) {
@@ -9942,10 +9911,8 @@ mod tests {
             local: true,
             recommended: false,
             suggested: false,
-            cloud_ready: false,
             size_b: None,
             disk_bytes: None,
-            cloud_variant: false,
             thinking,
             display_name: String::new(),
             fits: true,
@@ -10001,10 +9968,8 @@ mod tests {
             local: false,
             recommended: false,
             suggested: false,
-            cloud_ready: false,
             size_b: None,
             disk_bytes: None,
-            cloud_variant: false,
             thinking: None,
             display_name: String::new(),
             fits: true,
@@ -11100,10 +11065,8 @@ mod tests {
             local: false,
             recommended,
             suggested: false,
-            cloud_ready: false,
             size_b: None,
             disk_bytes: None,
-            cloud_variant: false,
             thinking: None,
             display_name: String::new(),
             fits: true,
@@ -11143,10 +11106,8 @@ mod tests {
             local: false,
             recommended,
             suggested: recommended,
-            cloud_ready: false,
             size_b: None,
             disk_bytes: None,
-            cloud_variant: false,
             thinking: None,
             display_name: String::new(),
             fits: true,
@@ -11244,15 +11205,13 @@ mod tests {
             local: !cloud,
             recommended: false,
             suggested: false,
-            cloud_ready: false,
             size_b: None,
             disk_bytes: None,
-            cloud_variant: false,
             thinking: None,
             fits: true,
         };
-        // Served both ways, too big here, the plan covering its cloud copy.
-        let both = ModelRow { cloud_ready: true, fits: false, downloaded: false, size_b: Some(27.3), ..row("qwen3.8-27b", "Qwen3.8 27B", false) };
+        // Too big here.
+        let both = ModelRow { fits: false, downloaded: false, size_b: Some(27.3), ..row("qwen3.8-27b", "Qwen3.8 27B", false) };
         let coder = ModelRow { downloaded: false, size_b: Some(30.5), ..row("qwen3-coder-30b-a3b", "Qwen3 Coder 30B A3B", false) };
         let small = ModelRow { recommended: true, ..row("qwen3.5-2b", "Qwen3.5 2B", false) };
         let glm = ModelRow { size_b: Some(744.0), ..row("glm-5.3", "GLM 5.3", true) };
@@ -11275,34 +11234,42 @@ mod tests {
         assert!(line("Caps").starts_with("Model Params Size Caps Note"), "{}", text);
         assert_eq!(line("Coder"), "› ↓ Qwen3 Coder 30B ~17 GB ✦ ⚒", "no A3B; its size guessed from its parameters");
         assert_eq!(line("Qwen3.5"), "● Qwen3.5 2B ✦ ⚒ recommended");
-        assert_eq!(line("Qwen3.8"), "↓ Qwen3.8 ☁ 27B ~15 GB ✦ ⚒ too big here: runs in cloud");
-        assert_eq!(line("Max"), "Qwen4 Max 2.4T cloud ✦ ⚒", "size from the catalog; nothing on disk in the cloud");
+        assert_eq!(line("Qwen3.8"), "↓ Qwen3.8 27B ~15 GB ✦ ⚒ too big");
+        assert_eq!(line("Max"), "Qwen4 Max 2.4T ✦ ⚒", "size from the catalog; nothing on disk");
         assert_eq!(line("Gemma"), "● Gemma 4 4B ✦ ⚒");
-        assert_eq!(line("GLM"), "GLM 5.3 744B cloud ✦ ⚒");
+        assert_eq!(line("GLM"), "GLM 5.3 744B ✦ ⚒");
         assert!(text.contains("✦ reasoning   ◉ vision   ⚒ tools   ● downloaded   ↓ not downloaded"), "the key: {}", text);
         // Narrow, the key wraps, and nothing of it is lost.
         let key: Vec<String> = model_key(40).iter().map(|l| l.to_string()).collect();
         assert!(key.len() > 1 && key.iter().all(|l| l.chars().count() < 40), "{:?}", key);
-        assert!(key.concat().contains("↓ not downloaded") && !key.concat().contains("☁"), "{:?}", key);
+        assert!(key.concat().contains("↓ not downloaded") && !text.contains("☁") && !text.contains("cloud"), "{:?}", key);
         // Off, a name is plain.
         assert_eq!(color_of(&app, 140, 44, "Qwen3.5"), Some(Color::Reset));
 
         // Too narrow for a row, its note breaks onto a line under its column.
+        let set_thinking = |app: &mut App, thinking| {
+            if let Overlay::Models { rows: Some(Ok(list)), .. } = &mut app.overlay {
+                list[2].thinking = thinking;
+            }
+        };
+        set_thinking(&mut app, Some(false));
         let narrow = screen(&app, 60, 44);
+        set_thinking(&mut app, None);
         let rows: Vec<&str> = narrow.lines().collect();
         let at = rows.iter().position(|r| r.contains("Qwen3.8")).expect(&narrow);
-        assert!(rows[at].trim_end().ends_with("too big here: runs"), "{}", narrow);
+        assert!(rows[at].contains("too big") && !rows[at].contains("reasoning"), "{}", narrow);
         let column = |row: &str, text: &str| row.find(text).map(|i| row[..i].chars().count());
-        assert_eq!(column(rows[at + 1], "in cloud"), column(rows[at], "too big"), "{}", narrow);
+        assert_eq!(column(rows[at + 1], "reasoning off"), column(rows[at], "too big"), "{}", narrow);
 
-        // On the both-ways row, Enter runs it in the cloud.
+        // A local model not downloaded yet is only offered as a download.
         let select = |app: &mut App, i| {
             if let Overlay::Models { selected, .. } = &mut app.overlay {
                 *selected = i;
             }
         };
         select(&mut app, 2);
-        assert!(screen(&app, 140, 44).contains("[enter] enable in cloud  [ctrl+r]"));
+        let text = screen(&app, 140, 44);
+        assert!(text.contains("[ctrl+d] download & enable  [ctrl+r]") && !text.contains("[enter]"), "{}", text);
 
         // In a short pane the list scrolls to keep the selected model in
         // view, the header staying put.
@@ -11324,18 +11291,12 @@ mod tests {
         let text = screen(&app, 140, 44);
         assert!(!text.contains('┃'), "{}", text);
 
-        // On in the cloud, its one row says so.
-        let on = ModelRow { cloud: true, enabled: true, cloud_ready: true, fits: false, downloaded: false, ..row("qwen3.8-27b", "Qwen3.8 27B", false) };
+        // Already on in the cloud from before, it reads as any model that's on.
+        let on = ModelRow { cloud: true, enabled: true, fits: false, downloaded: false, ..row("qwen3.8-27b", "Qwen3.8 27B", false) };
         app.overlay = Overlay::Models { rows: Some(Ok(vec![on])), selected: 0 };
         let text = screen(&app, 140, 24);
-        assert!(text.contains("Qwen3.8 ☁") && text.contains("[enter] disable"), "{}", text);
-        assert_eq!(color_of(&app, 140, 24, "Qwen3.8 ☁"), Some(Color::Green), "on: green");
-
-        // Signed out, or off the plan: the catalog still says there's a cloud
-        // copy; Enter has nothing to turn on, ctrl+d downloads it.
-        let locked_copy = ModelRow { cloud_variant: true, downloaded: false, ..row("qwen3.8-27b", "Qwen3.8 27B", false) };
-        assert_eq!(enter_action(&locked_copy, true), EnterAction::NeedsDownload);
-        assert!(can_download(&locked_copy));
+        assert!(!text.contains("☁") && text.contains("[enter] disable"), "{}", text);
+        assert_eq!(color_of(&app, 140, 24, "Qwen3.8"), Some(Color::Green), "on: green");
     }
 
     #[test]
@@ -11343,7 +11304,7 @@ mod tests {
         let mut app = app();
         app.phase = Phase::Ready;
         app.project = Some(("p1".into(), "Default".into()));
-        app.enable_model("qwen3.5-2b".into(), false);
+        app.enable_model("qwen3.5-2b".into(), true);
         assert!(matches!(app.entries.last(), Some(Entry::Notice(n)) if n == "Downloading qwen3.5-2b"));
         assert!(app.status_lines().is_empty());
     }
@@ -11379,10 +11340,8 @@ mod tests {
             local: true,
             recommended: false,
             suggested: false,
-            cloud_ready: false,
             size_b: None,
             disk_bytes: disk,
-            cloud_variant: false,
             thinking: None,
             fits: true,
         };
@@ -11412,10 +11371,8 @@ mod tests {
                 local: true,
                 recommended: false,
                 suggested: false,
-                cloud_ready: false,
                 size_b,
                 disk_bytes: None,
-                cloud_variant: false,
                 thinking: None,
                 fits: true,
             };
@@ -11432,7 +11389,7 @@ mod tests {
     }
 
     #[test]
-    fn a_model_too_big_for_the_machine_is_offered_in_the_cloud_not_as_a_download() {
+    fn a_model_too_big_for_the_machine_is_marked_and_still_a_download() {
         let mut app = app();
         app.phase = Phase::Ready;
         app.project = Some(("p1".into(), "Default".into()));
@@ -11449,34 +11406,17 @@ mod tests {
             local: true,
             recommended: false,
             suggested: false,
-            cloud_ready: false,
             size_b: None,
             disk_bytes: None,
-            cloud_variant: false,
             thinking: None,
             display_name: String::new(),
             fits: false,
         };
-        let ready = ModelRow { cloud_ready: true, ..big("qwen-ready") };
-        let local_only = big("llama-big");
-        app.overlay = Overlay::Models { rows: Some(Ok(vec![ready, local_only])), selected: 0 };
-        let select = |app: &mut App, i| {
-            if let Overlay::Models { selected, .. } = &mut app.overlay {
-                *selected = i;
-            }
-        };
-
+        app.overlay = Overlay::Models { rows: Some(Ok(vec![big("llama-big")])), selected: 0 };
         let text = screen(&app, 120, 24);
-        assert!(text.contains("too big here: runs in cloud"), "{}", text);
-        assert!(text.contains("[enter] enable in cloud  [ctrl+r]"), "{}", text);
-        assert!(!text.contains("ctrl+d"), "not offered as a download: {}", text);
-
-        // With no cloud copy to use (none, or not on the pro plan) it can
-        // still be downloaded, marked too big.
-        select(&mut app, 1);
-        let text = screen(&app, 120, 24);
-        assert!(text.lines().any(|l| l.contains("› ↓ llama-big") && l.contains("too big") && !l.contains("runs in cloud")), "{}", text);
+        assert!(text.lines().any(|l| l.contains("› ↓ llama-big") && l.contains("too big")), "{}", text);
         assert!(text.contains("[ctrl+d] download & enable"), "{}", text);
+        assert!(!text.contains("[enter]") && !text.contains("cloud"), "{}", text);
     }
 
     #[test]
@@ -11498,10 +11438,8 @@ mod tests {
             local: true,
             recommended: false,
             suggested: false,
-            cloud_ready: false,
             size_b: None,
             disk_bytes: None,
-            cloud_variant: false,
             thinking: None,
             display_name: String::new(),
             fits: true,
@@ -11541,10 +11479,8 @@ mod tests {
             local: true,
             recommended: false,
             suggested: false,
-            cloud_ready: false,
             size_b: None,
             disk_bytes: None,
-            cloud_variant: false,
             thinking: None,
             fits: true,
         };
@@ -11582,10 +11518,8 @@ mod tests {
             local: true,
             recommended: false,
             suggested: false,
-            cloud_ready: false,
             size_b: None,
             disk_bytes: None,
-            cloud_variant: false,
             thinking: None,
             display_name: String::new(),
             fits: true,
@@ -11601,7 +11535,7 @@ mod tests {
         let lines: Vec<String> = text.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
         assert!(lines.iter().any(|l| l == "↓ gemma4-e4b ◉ general"), "{}", text);
         assert!(lines.iter().any(|l| l == "› ● qwen3.5-2b ◉ general"), "{}", text);
-        assert!(lines.iter().any(|l| l == "sonnet cloud ◉ general"), "{}", text);
+        assert!(lines.iter().any(|l| l == "sonnet ◉ general"), "{}", text);
         assert_eq!(color_of(&app, 100, 24, "qwen3.5-2b"), Some(Color::Green), "on: green");
         assert!(text.contains("[enter] disable  [ctrl+r] refresh"), "{}", text);
         let select = |app: &mut App, i| {
