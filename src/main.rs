@@ -579,12 +579,6 @@ pub struct ModelRow {
     /// With none enabled, the one model the agent says to pick: its own
     /// choice for this machine.
     pub suggested: bool,
-    /// Served both ways and the plan (pro) covers the cloud copy: it can
-    /// run in the cloud instead of being downloaded (the catalog's `cloud`).
-    pub cloud_ready: bool,
-    /// The catalog also lists it to run in the cloud, whether or not the
-    /// plan covers that (`cloud_ready`): its cloud copy shows, locked.
-    pub cloud_variant: bool,
     /// Its local copy fits this machine's memory, as far as its size is
     /// known; one of unknown size is taken to fit.
     pub fits: bool,
@@ -645,8 +639,6 @@ pub fn model_row(model: &serde_json::Value, entry: Option<&serde_json::Value>, t
         local,
         recommended: model["recommended"].as_bool().unwrap_or_default(),
         suggested: model["suggested"].as_bool().unwrap_or_default(),
-        cloud_ready: local && model["cloud"].as_bool().unwrap_or_default(),
-        cloud_variant: local && model["cloud_variant"].as_bool().unwrap_or_default(),
         fits: fits(model["param_size_b"].as_f64(), total_gb),
         size_b: model["param_size_b"].as_f64().filter(|n| *n > 0.0),
         // The agent sizes what it downloaded, so a row shows it only as
@@ -854,32 +846,9 @@ pub fn project_skills(client: &Client, project_id: &str) -> Result<Vec<(String, 
 }
 
 /// The steps of enabling `name`, reported on `list`: the checklist, or the
-/// TUI's downloads panel.  With `cloud`, a model served both ways is set to
-/// run in the cloud, with nothing downloaded.
-pub fn enable_steps(list: &mut dyn Steps, client: &Client, project_id: &str, name: &str, cloud: bool) {
-    if cloud {
-        let register = list.add(&format!("Run {} in the cloud", name));
-        let enable = list.add("Enable for project");
-        list.start(register);
-        framework::stream_progress(
-            &base_url(),
-            "/v1/init",
-            serde_json::json!({ "model_name": name, "project_id": project_id, "cloud": true }),
-            list,
-            register,
-            &|status| match status {
-                "model_ready" => framework::Stage::Done(register),
-                _ => framework::Stage::Other,
-            },
-        );
-        list.finish_before(enable);
-        list.start(enable);
-        if let Err(e) = patch_project_model(client, project_id, name, true) {
-            list.fail(enable, e);
-        }
-        list.done(enable);
-        return;
-    }
+/// TUI's downloads panel.  A model with a local copy is always enabled as
+/// that copy, downloaded first if need be.
+pub fn enable_steps(list: &mut dyn Steps, client: &Client, project_id: &str, name: &str) {
     let download = list.add(&format!("Download {}", name));
     let enable = list.add("Enable for project");
 
@@ -1232,11 +1201,4 @@ mod tests {
         assert!(model_row(&serde_json::json!({"name": "m", "local": true}), None, 16.0).fits, "an unknown size is taken to fit");
     }
 
-    #[test]
-    fn the_cloud_copy_is_offered_only_for_a_model_served_both_ways() {
-        let row = model_row(&serde_json::json!({"name": "q", "type": "local", "local": true, "cloud": true}), None, 16.0);
-        assert!(row.cloud_ready && !row.cloud, "offered, not yet running there");
-        let row = model_row(&serde_json::json!({"name": "s", "type": "remote", "cloud": true}), None, 16.0);
-        assert!(!row.cloud_ready, "a cloud-only model has no copy to offer instead");
-    }
 }
