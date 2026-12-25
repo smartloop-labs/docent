@@ -2,3 +2,10 @@
 # public, so a fresh clone builds with no credentials.
 [registries.smartloop]
 index = "sparse+https://dl.smartloop.ai/crates/"
+
+# Compiled into the binary (`env!` in src/framework.rs): where a first run
+# downloads the embedding model from. At runtime SLP_EMBEDDING_GGUF_FILE and
+# SLP_EMBEDDING_GGUF_BASE_URL still override them.
+[env]
+DOCENT_EMBEDDING_FILE = "bge-m3-Q4_K_M.gguf"
+DOCENT_EMBEDDING_BASE_URL = "https://dl.smartloop.ai/embeddings"

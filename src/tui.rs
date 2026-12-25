@@ -7415,7 +7415,6 @@ fn step_notice(step: &StepRow) -> String {
         label => match detail {
             "" | "ready" => format!("{} ready", label),
             "downloaded" => format!("{} already downloaded", label),
-            "on first index" => format!("{} download on first index", label),
             _ => format!("{} ({})", label, detail),
         },
     }
