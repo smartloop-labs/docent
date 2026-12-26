@@ -24,9 +24,10 @@ use crate::progress::{Checklist, Steps, format_size};
 /// SLP framework version built into this CLI.
 pub const VERSION: &str = smartloop::VERSION;
 const DEFAULT_PORT: u16 = 38540;
-const DEFAULT_DOWNLOAD_URL: &str = "https://dl.smartloop.ai";
-/// Embedding GGUF SLP loads for document search (AppSettings.embedding_gguf_file).
-const EMBEDDING_FILE: &str = "bge-m3-Q4_K_M.gguf";
+/// Embedding GGUF SLP loads for document search (AppSettings.embedding_gguf_file),
+/// and where it's downloaded from. Both are set in .cargo/config.toml.
+const EMBEDDING_FILE: &str = env!("DOCENT_EMBEDDING_FILE");
+const EMBEDDING_BASE_URL: &str = env!("DOCENT_EMBEDDING_BASE_URL");
 const START_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long `docent agent stop` waits for a graceful exit before killing.
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -295,7 +296,7 @@ pub fn prepare(list: &mut dyn Steps, client: &Client, base_url: &str, local: boo
     let base_url = &crate::base_url();
     if needs_setup(client, base_url) {
         let steps = queued.unwrap_or_else(|| queue_setup(list));
-        setup(list, &steps, client, base_url);
+        setup(list, &steps, base_url);
     } else if let Some(steps) = queued {
         for step in steps.all() {
             list.set_detail(step, "ready");
@@ -410,22 +411,14 @@ fn needs_setup(client: &Client, base_url: &str) -> bool {
     !has_projects || !model_loaded
 }
 
-/// First-run setup: make sure the workspace exists, fetch the embedding model
-/// document search needs, then let `/v1/bootstrap` download the chat model,
-/// create the default project and load it.
-fn setup(list: &mut dyn Steps, steps: &SetupSteps, client: &Client, base_url: &str) {
+/// First-run setup: fetch the embedding model document search needs, then let
+/// `/v1/bootstrap` download the chat model, create the default project and
+/// load it. The embeddings don't wait for a workspace: they go in the home's
+/// shared models folder, and a new agent has no workspace until bootstrap.
+fn setup(list: &mut dyn Steps, steps: &SetupSteps, base_url: &str) {
     let SetupSteps { embeddings, model, project, load, services } = *steps;
 
-    // A plain read that creates the workspace when there isn't one.
-    let _ = client.get(format!("{}/v1/models/workspace", base_url)).send();
-    match workspace_dir() {
-        Some(_) => ensure_embeddings(list, embeddings),
-        // The agent fetches it itself the first time it indexes.
-        None => {
-            list.set_detail(embeddings, "on first index");
-            list.done(embeddings);
-        }
-    }
+    ensure_embeddings(list, embeddings);
 
     stream_progress(base_url, "/v1/bootstrap", serde_json::json!({}), list, model, &|status| {
         match status {
@@ -458,17 +451,6 @@ fn project_dir_in(config: &serde_json::Value, project: &str) -> Option<PathBuf> 
         .find(|p| p["id"].as_str() == Some(project))?["project_dir"]
         .as_str()
         .map(PathBuf::from)
-}
-
-/// The workspace SLP is using, waiting a while for a new agent to make it.
-fn workspace_dir() -> Option<PathBuf> {
-    for _ in 0..30 {
-        if let Some(dir) = find_workspace() {
-            return Some(dir);
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    None
 }
 
 /// Where SLP keeps every model's weights, embeddings and speech included:
@@ -532,7 +514,7 @@ fn ensure_embeddings(list: &mut dyn Steps, step: usize) {
 fn embedding_source() -> (String, String) {
     let file = std::env::var("SLP_EMBEDDING_GGUF_FILE").unwrap_or_else(|_| EMBEDDING_FILE.to_string());
     let base = std::env::var("SLP_EMBEDDING_GGUF_BASE_URL")
-        .unwrap_or_else(|_| format!("{}/embeddings", DEFAULT_DOWNLOAD_URL));
+        .unwrap_or_else(|_| EMBEDDING_BASE_URL.to_string());
     (base.trim_end_matches('/').to_string(), file)
 }
 
@@ -745,7 +727,11 @@ fn launch(list: &mut dyn Steps, step: usize, client: &Client) {
     // A file left by an agent that didn't stop cleanly would point at a dead
     // port; the new agent writes its own once it binds.
     let _ = fs::remove_file(port_path());
+    // The agent loads the file setup downloads, whatever this build names.
+    let (embedding_url, embedding_file) = embedding_source();
     cmd.env("SLP_HOME", &home)
+        .env("SLP_EMBEDDING_GGUF_FILE", embedding_file)
+        .env("SLP_EMBEDDING_GGUF_BASE_URL", embedding_url)
         .current_dir(&home)
         .stdin(Stdio::null())
         .stdout(log)
