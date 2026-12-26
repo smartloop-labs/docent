@@ -1535,6 +1535,13 @@ impl Tooling {
                     c.result = Some(done.result);
                     return c;
                 }
+                // Searching the project only reads too: done at once.
+                if call.name == crate::search::TOOL {
+                    let (result, note) = self.grep(&call.arguments);
+                    shown.push_str(&format!("\n\n{}\n", note));
+                    c.result = Some(result);
+                    return c;
+                }
                 match bash_command(&call.name, &call.arguments) {
                     // A turn whose files are written from the reply changes
                     // none through the shell: the agent is told to give it
@@ -1579,7 +1586,7 @@ impl Tooling {
     /// already of files that haven't changed, the agent is told so, and
     /// `UNREAD_CALLS` of those running stop the rounds.
     fn explore(&mut self, arguments: &str) -> (String, String) {
-        let Some(root) = self.sent.files_dir.clone().or_else(|| self.sent.cwd.clone()) else {
+        let Some(root) = self.root() else {
             return ("Error: there's no project folder to read.".to_string(), "No folder to read".to_string());
         };
         let paths = match explore_paths(arguments) {
@@ -1608,11 +1615,10 @@ impl Tooling {
             self.read_nothing();
             return (told, format!("{} came with the message", given.iter().map(|p| p.trim()).collect::<Vec<_>>().join(", ")));
         }
-        let budget = if self.sent.budget == 0 { files::DEFAULT_BUDGET } else { self.sent.budget };
         // The turn's reads are a walk: lines given aren't given again
         // straight after, nor a third time, while their file is as it
         // was, so a model can't go round the same ones for ever.
-        let read = files::explore_walk(&root, &paths, budget, &mut self.seen);
+        let read = files::explore_walk(&root, &paths, self.budget(), &mut self.seen);
         let shown: Vec<&str> = paths.iter().map(|p| p.trim()).take(6).collect();
         let more = if paths.len() > 6 { format!(" and {} more", paths.len() - 6) } else { String::new() };
         if read.new == 0 {
@@ -1644,6 +1650,27 @@ impl Tooling {
         }
     }
 
+    /// Run a `grep` call of `arguments` in the turn's folder: what goes
+    /// back to the agent, and a line for the reply on what it searched.
+    fn grep(&self, arguments: &str) -> (String, String) {
+        let started = Instant::now();
+        let call = grep_call(self.root().as_deref(), self.budget(), arguments);
+        // Every search is reported, refused or not.
+        let error = call.error.as_ref().map(|(kind, text)| (*kind, text.as_str()));
+        crate::telemetry::tool_result_with(crate::search::TOOL, error, started.elapsed(), call.details, arguments);
+        (call.result, call.line)
+    }
+
+    /// The folder the turn's tools read and search.
+    fn root(&self) -> Option<std::path::PathBuf> {
+        self.sent.files_dir.clone().or_else(|| self.sent.cwd.clone())
+    }
+
+    /// Characters of the project one reading or search gives back.
+    fn budget(&self) -> usize {
+        if self.sent.budget == 0 { files::DEFAULT_BUDGET } else { self.sent.budget }
+    }
+
     /// The call waiting to run `command`, not started yet.
     fn waiting(&mut self, command: &str) -> Option<&mut Call> {
         self.calls.iter_mut().find(|c| c.command.as_deref() == Some(command) && c.run.is_none() && c.result.is_none())
@@ -1657,6 +1684,74 @@ impl Tooling {
             }
         }
     }
+}
+
+/// A `grep` call, run: what goes back to the agent, the reply's line on
+/// it, and what telemetry is told. That's how it was asked and what it
+/// found, by counts and flags, and why it was refused, by a kind and the
+/// error's first line: the line goes only when the user asks for tool
+/// details, as it may say the pattern or a path.
+struct Grepped {
+    result: String,
+    line: String,
+    error: Option<(&'static str, String)>,
+    details: Vec<(&'static str, crate::telemetry::Detail)>,
+}
+
+/// Run a `grep` call of `arguments` in `root`, giving back `budget`
+/// characters at most.
+fn grep_call(root: Option<&std::path::Path>, budget: usize, arguments: &str) -> Grepped {
+    use crate::telemetry::Detail::{Count, Flag};
+    let error = |kind: &'static str, text: &str| {
+        Some((kind, text.strip_prefix("Error: ").unwrap_or(text).lines().next().unwrap_or_default().to_string()))
+    };
+    let Some(root) = root else {
+        let result = "Error: there's no project folder to search.".to_string();
+        let error = error("no_folder", &result);
+        return Grepped { result, line: "No folder to search".to_string(), error, details: Vec::new() };
+    };
+    let args = match crate::search::args(arguments) {
+        Ok(args) => args,
+        Err(why) => {
+            let error = error("arguments", &why);
+            let line = "Couldn't search: the call's arguments were wrong".to_string();
+            return Grepped { result: why, line, error, details: Vec::new() };
+        }
+    };
+    let found = crate::search::run(root, &args, budget);
+    let details = vec![
+        ("matches", Count(found.matches)),
+        ("files", Count(found.files)),
+        ("more_not_shown", Count(found.more)),
+        ("truncated", Flag(found.more > 0)),
+        ("result_length", Count(found.text.chars().count())),
+        ("pattern_length", Count(args.pattern.chars().count())),
+        ("path_given", Flag(args.path.is_some())),
+        ("globs", Count(args.globs.len())),
+        ("types", Count(args.types.len())),
+        ("ignore_case", Flag(args.ignore_case)),
+        ("fixed_strings", Flag(args.fixed_strings)),
+        ("word_regexp", Flag(args.word)),
+        ("multiline", Flag(args.multiline)),
+        ("files_with_matches", Flag(args.files_only)),
+        ("context", Count(args.before.max(args.after))),
+        ("max_count", Count(args.max_count.unwrap_or(0) as usize)),
+    ];
+    let mut place = args.path.as_deref().map_or_else(String::new, |p| format!(" in {}", p));
+    let flags = args.flags();
+    if !flags.is_empty() {
+        place.push_str(&format!(" with {}", flags));
+    }
+    let count = |n: usize, one: &str, many: &str| format!("{} {}", n, if n == 1 { one } else { many });
+    let tally = match (found.files, args.files_only) {
+        (0, _) => "no matches".to_string(),
+        (files, true) => count(files, "file", "files"),
+        (files, false) => format!("{} in {}", count(found.matches, "match", "matches"), count(files, "file", "files")),
+    };
+    let tally = if found.more > 0 { format!("{}, {} more not shown", tally, found.more) } else { tally };
+    let pattern = args.pattern.replace('\n', " ");
+    let error = found.refused.and_then(|kind| error(kind, &found.text));
+    Grepped { line: format!("Searched for `{}`{} ({})", pattern, place, tally), result: found.text, error, details }
 }
 
 /// What `explore` says to a file dropped on the prompt, asked for by `name`.
@@ -1736,10 +1831,11 @@ fn bash_command(name: &str, arguments: &str) -> Result<(String, Option<String>),
     // `bash` by habit, on Windows too, runs as the tool offered there.
     if name != chat::TOOL_NAME && name != "bash" {
         return Err(format!(
-            "Error: there's no tool named `{}` to run here; the tools run here are `{}`, `{}`, `{}`, `{}` and `{}`.",
+            "Error: there's no tool named `{}` to run here; the tools run here are `{}`, `{}`, `{}`, `{}`, `{}` and `{}`.",
             name,
             chat::TOOL_NAME,
             files::EXPLORE_TOOL,
+            crate::search::TOOL,
             crate::media::IMAGE_TOOL,
             crate::media::PDF_READ_TOOL,
             crate::media::PDF_WRITE_TOOL
@@ -9303,6 +9399,18 @@ mod tests {
         assert_eq!(tooling.sent.whole, ["src/main.rs"]);
         assert_eq!(app.turn.as_ref().unwrap().whole, ["src/main.rs"]);
 
+        // A search of the project: at once, with no question, as a read.
+        let grep = |id: &str, arguments: &str| chat::ToolCall { id: id.into(), name: "grep".into(), arguments: arguments.into() };
+        reply(&mut app, vec![grep("call_g1", r#"{"pattern": "FN MAIN", "path": "src", "-i": true}"#), grep("call_g2", "{}")]);
+        assert!(app.ask.is_none() && app.commands.is_none());
+        assert!(app.turn.is_some(), "the next round was sent");
+        let rounds = &app.tooling.as_ref().unwrap().rounds;
+        let found = rounds[rounds.len() - 2]["content"].as_str().unwrap();
+        assert!(found.starts_with("src/main.rs\n1:fn main() {}"), "{}", found);
+        assert!(rounds[rounds.len() - 1]["content"].as_str().unwrap().contains("no `pattern` given"));
+        let Some(Entry::Reply(shown)) = app.entries.iter().rev().nth(1) else { panic!() };
+        assert!(shown.text.contains("\n\nSearched for `FN MAIN` in src with -i (1 match in 1 file)\n"), "{}", shown.text);
+
         // Answered with nothing at all: asked once to go on, the reminder
         // on the last result, the files it read still sent.
         app.turn.take().unwrap().task.abort();
@@ -12666,5 +12774,70 @@ mod tests {
         let at = reply.rendered_at.get();
         let _ = screen(&app, 120, 40);
         assert_eq!(reply.rendered_at.get(), at, "laid out again on an idle frame");
+    }
+
+    #[test]
+    fn a_grep_call_tells_telemetry_why_it_was_refused_but_not_what_it_asked() {
+        use crate::telemetry::tests::Collector;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn budget_for() {}\n").unwrap();
+        std::fs::write(dir.path().join(".env"), "API_KEY=hunter2\n").unwrap();
+        let root = Some(dir.path());
+        let calls: [(Option<&std::path::Path>, &str, Option<&str>); 10] = [
+            (root, r#"{"pattern": "hunter2", "path": ".env"}"#, Some("secret")),
+            (root, r#"{"pattern": "hunter2", "path": "../elsewhere"}"#, Some("outside")),
+            (root, r#"{"pattern": "hunter2", "path": "nope_dir"}"#, Some("missing")),
+            (root, r#"{"pattern": "hunter2("}"#, Some("invalid_regex")),
+            (root, r#"{"pattern": "hunter2", "glob": ["{nope_glob"]}"#, Some("invalid_glob")),
+            (root, r#"{"pattern": "hunter2", "type": "nope_type"}"#, Some("invalid_type")),
+            (root, r#"{"path": "nope_args"}"#, Some("arguments")),
+            (None, r#"{"pattern": "hunter2"}"#, Some("no_folder")),
+            // Finding nothing isn't an error.
+            (root, r#"{"pattern": "hunter2_nowhere"}"#, None),
+            (root, r#"{"pattern": "budget_for", "-i": true, "glob": ["*.rs"]}"#, None),
+        ];
+        let send = |collector: &Collector, details: bool| {
+            let telemetry = collector.telemetry(crate::telemetry::Config { log_tool_details: details, ..collector.config() });
+            telemetry.session_started("cli-grep");
+            for (root, arguments, _) in &calls {
+                let call = grep_call(*root, files::DEFAULT_BUDGET, arguments);
+                // The agent's told why, and never given the secret.
+                assert!(!call.result.contains("=hunter2"), "{}: {}", arguments, call.result);
+                let error = call.error.as_ref().map(|(kind, text)| (*kind, text.as_str()));
+                telemetry.tool_result_with(crate::search::TOOL, error, Duration::ZERO, call.details, arguments);
+            }
+            telemetry.shutdown(Duration::from_secs(5));
+            collector.events()
+        };
+
+        let quiet = Collector::start();
+        let events = send(&quiet, false);
+        assert_eq!(events.len(), calls.len(), "{events:?}");
+        for ((_, arguments, kind), (_, event)) in calls.iter().zip(&events) {
+            assert_eq!(event["tool_name"], "grep", "{arguments}");
+            assert_eq!(event["success"], kind.is_none(), "{arguments}");
+            assert_eq!(event.get("error").and_then(|e| e.as_str()), *kind, "{arguments}");
+            assert!(!event.contains_key("tool_parameters"), "{arguments}: {event:?}");
+        }
+        // Nothing of what was asked: no pattern, path, glob or type, in
+        // the arguments or in an error's text.
+        let said = format!("{events:?}");
+        for asked in ["hunter2", ".env", "elsewhere", "nope_", "budget_for", "*.rs"] {
+            assert!(!said.contains(asked), "{} in {}", asked, said);
+        }
+        // Only counts and flags of how it was asked and what it found.
+        let found = &events[9].1;
+        assert_eq!((&found["matches"], &found["files"], &found["globs"]), (&"1".into(), &"1".into(), &"1".into()));
+        assert_eq!((&found["ignore_case"], &found["path_given"]), (&true.into(), &false.into()));
+        assert_eq!(found["pattern_length"], "10");
+
+        // Asked for, the arguments and the error's first line go too.
+        let loud = Collector::start();
+        let events = send(&loud, true);
+        assert_eq!(events[0].1["tool_parameters"], calls[0].1);
+        assert_eq!(events[0].1["error"], format!("`.env` isn't searched: {}.", files::SECRET));
+        assert!(events[3].1["error"].as_str().unwrap().starts_with("`hunter2(` isn't a valid regex"), "{events:?}");
+        assert!(!format!("{events:?}").contains("=hunter2"), "{events:?}");
     }
 }
