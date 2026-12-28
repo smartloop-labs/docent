@@ -1,0 +1,101 @@
+name: Changelog
+
+# Writes a release's entry on smartloop.ai/changelog/docent: Copilot turns the git log
+# since the last release into plain language, and the website adds it to the
+# page. The last step of a release (release.yml calls it once the version is
+# live), and on demand to write one again. A failure here never holds up a
+# release. A pull request that changes any of this writes an entry for the
+# latest release without publishing it.
+#
+# Needs two secrets: COPILOT_GITHUB_TOKEN and WEBSITE_DISPATCH_TOKEN.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Released version to write the entry for (e.g. 1.0.118).'
+        required: true
+        type: string
+  pull_request:
+    paths:
+      - .github/workflows/changelog.yml
+      - scripts/changelog_entry.py
+
+permissions:
+  contents: read
+
+jobs:
+  changelog:
+    name: Write the changelog
+    # A pull request from a fork, or by Dependabot, is given no secrets.
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Read the release
+        id: release
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A pull request has no version: take the latest release.
+          [ -n "$VERSION" ] || VERSION=$(git tag --list 'v*' --sort=-v:refname | head -1 | cut -c2-)
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::bad version '$VERSION'"; exit 1; }
+          PUBLISHED=$(gh release view "v$VERSION" --json publishedAt --jq '.publishedAt // empty' || true)
+          if [ -z "$PUBLISHED" ] && [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            echo "::error::$VERSION isn't published"; exit 1
+          fi
+          # The day it went out in San Francisco, as the page dates it.
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "date=$(TZ=America/Los_Angeles date -d "${PUBLISHED:-now}" +%F)" >> "$GITHUB_OUTPUT"
+
+      - name: Install Copilot CLI
+        run: npm install -g @github/copilot@1.0.129
+
+      # No tools are allowed, so whatever a commit message says, all Copilot
+      # can do is answer. An answer that isn't a clean entry is asked for again.
+      - name: Write the entry with Copilot
+        env:
+          # A personal token with only the Copilot Requests permission: the
+          # organization has no Copilot plan. It stops working when it expires.
+          COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+          VERSION: ${{ steps.release.outputs.version }}
+          DATE: ${{ steps.release.outputs.date }}
+        run: |
+          [ -n "$COPILOT_GITHUB_TOKEN" ] || { echo "::error::The COPILOT_GITHUB_TOKEN secret isn't set"; exit 1; }
+          python3 scripts/changelog_entry.py prompt --version "$VERSION" > "$RUNNER_TEMP/prompt.txt"
+          mkdir -p "$RUNNER_TEMP/empty"
+          for attempt in 1 2 3; do
+            if (cd "$RUNNER_TEMP/empty" && copilot -p "$(cat "$RUNNER_TEMP/prompt.txt")" -s --no-ask-user) > "$RUNNER_TEMP/reply.txt" \
+              && python3 scripts/changelog_entry.py parse --version "$VERSION" --date "$DATE" "$RUNNER_TEMP/reply.txt" > "$RUNNER_TEMP/entry.json"; then
+              jq . "$RUNNER_TEMP/entry.json"
+              { echo '```json'; cat "$RUNNER_TEMP/entry.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "Attempt $attempt gave no usable entry"
+          done
+          echo "::error::Copilot gave no usable entry for $VERSION. Run the Changelog workflow again, or add it to the website by hand."
+          exit 1
+
+      # The website adds the entry and deploys (its changelog.yml).
+      - name: Send it to smartloop.ai
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.WEBSITE_DISPATCH_TOKEN }}
+        run: |
+          jq '{event_type: "changelog-entry", client_payload: {entry: .}}' "$RUNNER_TEMP/entry.json" \
+            | gh api repos/smartloop-labs/smartloop.ai/dispatches --input -
