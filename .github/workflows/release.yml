@@ -498,3 +498,14 @@ jobs:
             "${NOTES[@]}" \
             --generate-notes \
             artifacts/*
+
+  # Last, once the version is out: its entry on smartloop.ai/changelog/docent.
+  # The release stands if this fails; run the Changelog workflow to try again.
+  changelog:
+    needs: [prepare, release]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/changelog.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+    secrets: inherit
