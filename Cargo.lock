@@ -5481,9 +5481,9 @@ checksum = "5b3dc8af474f516a851ff4bd12db780f948b9250ad37211e4eec0bccea54e01b"
 
 [[package]]
 name = "smartloop"
-version = "1.2.65"
+version = "1.2.66"
 source = "sparse+https://dl.smartloop.ai/crates/"
-checksum = "3f8624c8d40f70764889d913b2630f526708231b630517e619bd1aa3fdda750c"
+checksum = "f9fe82ae778f411b7aad0154980facc7be1050df929a520b94e3c6bdd1632fea"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -5560,9 +5560,9 @@ dependencies = [
 
 [[package]]
 name = "smartloop-model-server"
-version = "1.2.65"
+version = "1.2.66"
 source = "sparse+https://dl.smartloop.ai/crates/"
-checksum = "3ee7e0abe0ca332350eb276cca6283f0b8b5c27e788d5e6a1d26fe4f96b03704"
+checksum = "962b11d783b9a71c63d5bcd6a43f2aaa7d78f23a33dc2005262189b10e50c896"
 dependencies = [
  "anyhow",
  "async-stream",
