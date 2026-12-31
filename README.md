@@ -319,7 +319,10 @@ export OTEL_LOGS_EXPORT_INTERVAL=1000               # ms; how soon events go out
 - **Nothing listening:** exports fail quietly in the background and docent
   carries on; on quit it waits at most two seconds for the last batch.
 - **Privacy:** no prompt or file content is sent. `OTEL_LOG_USER_PROMPTS=1`
-  adds the prompt text to `user_prompt` events.
+  adds the prompt text to `user_prompt` events. `OTEL_LOG_TOOL_DETAILS=1`
+  adds a tool call's arguments to `tool_result` events as
+  `tool_parameters`, such as a search's pattern and paths, and its `error`
+  whole rather than as a kind.
 
 Every metric and event carries `session.id`. The resource has
 `service.name=docent`, `service.version` and `process.pid`, so a monitor can
@@ -346,7 +349,7 @@ body:
 | `api_request` | `model`, `duration_ms`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens` |
 | `api_error` | `model`, `error`, `status_code`, `attempt`, `duration_ms`; the token counts above when the failed turn used any |
 | `tool_decision` | `tool_name`, `decision` (`accept`, `reject`), `source` (`config`, `user_temporary`, `user_permanent`, `user_reject`) |
-| `tool_result` | `tool_name`, `success`, `duration_ms`, `error` |
+| `tool_result` | `tool_name`, `success`, `duration_ms`, `error`; `tool_parameters` with `OTEL_LOG_TOOL_DETAILS=1`; for `grep`, the details below |
 | `agent_state` | `state` (`working`, `blocked`, `idle`, `error`), `reason`, `tool_name` when a tool is involved |
 | `session_end` | `reason` (`quit`, `panic`, `switch`) |
 
@@ -360,6 +363,15 @@ monitor that hears nothing for longer can treat the session as gone.
 | `working` | `thinking`, `streaming`, `server:<step>` (the agent's `chat.status` step while it's under way, e.g. `server:index`), `tool:bash`, `command` (a `!` command), `check`, `lookup`, `busy` |
 | `idle` | `ready`, `turn_done`, `interrupted` |
 | `error` | `turn_failed`, until the next prompt |
+
+A `grep` call's `tool_result` also says how it was asked and what it found,
+by counts and flags: `matches`, `files`, `more_not_shown`, `truncated`,
+`result_length`, `pattern_length`, `path_given`, `globs`, `types`,
+`ignore_case`, `fixed_strings`, `word_regexp`, `multiline`,
+`files_with_matches`, `context` and `max_count`. A refused search's `error`
+is one of `no_folder`, `arguments`, `outside`, `missing`, `secret`,
+`invalid_regex`, `invalid_glob` or `invalid_type`; finding nothing isn't an
+error.
 
 In a [Herdr](https://herdr.dev) pane, docent also tells Herdr what it's doing
 (working, waiting on your OK or a password, or idle) and which session to

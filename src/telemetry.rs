@@ -39,6 +39,9 @@ pub struct Config {
     pub logs: Option<Signal>,
     /// `OTEL_LOG_USER_PROMPTS=1`: events carry the prompt text itself.
     pub log_prompts: bool,
+    /// `OTEL_LOG_TOOL_DETAILS=1`: `tool_result` events carry the call's
+    /// arguments, such as a search's pattern and paths, and its errors whole.
+    pub log_tool_details: bool,
     /// `OTEL_LOGS_EXPORT_INTERVAL`, in place of the SDK's batch delay.
     pub logs_interval: Option<Duration>,
     /// Metrics carry `session.id` unless `OTEL_METRICS_INCLUDE_SESSION_ID`
@@ -49,7 +52,14 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { metrics: None, logs: None, log_prompts: false, logs_interval: None, metrics_session_id: true }
+        Config {
+            metrics: None,
+            logs: None,
+            log_prompts: false,
+            log_tool_details: false,
+            logs_interval: None,
+            metrics_session_id: true,
+        }
     }
 }
 
@@ -98,6 +108,7 @@ impl Config {
             metrics,
             logs,
             log_prompts: on("OTEL_LOG_USER_PROMPTS"),
+            log_tool_details: on("OTEL_LOG_TOOL_DETAILS"),
             logs_interval,
             metrics_session_id: !off("OTEL_METRICS_INCLUDE_SESSION_ID"),
         };
@@ -111,6 +122,7 @@ pub struct Telemetry {
     loggers: Option<SdkLoggerProvider>,
     logger: Option<SdkLogger>,
     log_prompts: bool,
+    log_tool_details: bool,
     metrics_session_id: bool,
     session: Mutex<String>,
     /// Orders events, which can share a timestamp.
@@ -191,6 +203,31 @@ pub fn tool_decision(tool: &str, accepted: bool, source: &'static str) {
 pub fn tool_result(tool: &str, error: Option<&str>, duration: Duration) {
     if let Some(telemetry) = TELEMETRY.get() {
         telemetry.tool_result(tool, error, duration);
+    }
+}
+
+/// What a tool call did, beyond whether it worked: how much it found or
+/// read, and how it was asked. Counts and flags only, never what the
+/// project holds.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Detail {
+    Count(usize),
+    Flag(bool),
+}
+
+/// `tool` finished, as `tool_result` does, with `details` of what it did.
+/// The call's `arguments`, and `error` whole rather than its `kind`, go
+/// only with `OTEL_LOG_TOOL_DETAILS=1`: they can hold the project's names
+/// and paths.
+pub fn tool_result_with(
+    tool: &str,
+    error: Option<(&'static str, &str)>,
+    duration: Duration,
+    details: Vec<(&'static str, Detail)>,
+    arguments: &str,
+) {
+    if let Some(telemetry) = TELEMETRY.get() {
+        telemetry.tool_result_with(tool, error, duration, details, arguments);
     }
 }
 
@@ -333,6 +370,7 @@ impl Telemetry {
             loggers,
             logger,
             log_prompts: config.log_prompts,
+            log_tool_details: config.log_tool_details,
             metrics_session_id: config.metrics_session_id,
             session: Mutex::new(String::new()),
             sequence: AtomicU64::new(0),
@@ -460,6 +498,38 @@ impl Telemetry {
         self.event("tool_result", attributes);
     }
 
+    pub fn tool_result_with(
+        &self,
+        tool: &str,
+        error: Option<(&'static str, &str)>,
+        duration: Duration,
+        details: Vec<(&'static str, Detail)>,
+        arguments: &str,
+    ) {
+        let mut attributes = vec![
+            ("tool_name", tool.to_string().into()),
+            ("success", AnyValue::from(error.is_none())),
+            ("duration_ms", (duration.as_millis() as i64).into()),
+        ];
+        if let Some((kind, whole)) = error {
+            let said = if self.log_tool_details { whole } else { kind };
+            attributes.push(("error", said.to_string().into()));
+        }
+        for (name, detail) in details {
+            attributes.push((
+                name,
+                match detail {
+                    Detail::Count(n) => (n as i64).into(),
+                    Detail::Flag(on) => on.into(),
+                },
+            ));
+        }
+        if self.log_tool_details {
+            attributes.push(("tool_parameters", arguments.to_string().into()));
+        }
+        self.event("tool_result", attributes);
+    }
+
     pub fn lines_changed(&self, added: usize, removed: usize) {
         for (kind, count) in [("added", added), ("removed", removed)] {
             if count > 0 {
@@ -580,7 +650,39 @@ pub(crate) mod tests {
             Config::from_env(env(&[(ENABLE, "1"), ("OTEL_LOG_USER_PROMPTS", "1"), ("OTEL_LOGS_EXPORT_INTERVAL", "250")]));
         let config = config.unwrap();
         assert!(config.log_prompts);
+        assert!(!config.log_tool_details);
         assert_eq!(config.logs_interval, Some(Duration::from_millis(250)));
+        let (config, _) = Config::from_env(env(&[(ENABLE, "1"), ("OTEL_LOG_TOOL_DETAILS", "1")]));
+        assert!(config.unwrap().log_tool_details);
+    }
+
+    #[test]
+    fn a_tools_details_go_and_its_arguments_only_when_asked() {
+        let collector = Collector::start();
+        let quiet = collector.telemetry(collector.config());
+        quiet.session_started("cli-8");
+        let details = || vec![("matches", Detail::Count(3)), ("files_only", Detail::Flag(false))];
+        let arguments = r#"{"pattern": "hunter2"}"#;
+        quiet.tool_result_with("grep", None, Duration::from_millis(4), details(), arguments);
+        quiet.tool_result_with("grep", Some(("invalid_regex", "`hunter2(` isn't a valid regex")), Duration::ZERO, details(), arguments);
+        quiet.shutdown(Duration::from_secs(5));
+        let telling = Collector::start();
+        let loud = telling.telemetry(Config { log_tool_details: true, ..telling.config() });
+        loud.session_started("cli-9");
+        loud.tool_result_with("grep", Some(("invalid_regex", "`hunter2(` isn't a valid regex")), Duration::ZERO, details(), arguments);
+        loud.shutdown(Duration::from_secs(5));
+
+        let events = collector.events();
+        assert_eq!(events.len(), 2, "{events:?}");
+        let (_, found) = &events[0];
+        assert_eq!((&found["tool_name"], &found["success"]), (&"grep".into(), &true.into()));
+        assert_eq!((&found["matches"], &found["files_only"]), (&"3".into(), &false.into()));
+        // The pattern stays out, in the arguments and in the error.
+        assert!(!format!("{events:?}").contains("hunter2"), "{events:?}");
+        assert_eq!(events[1].1["error"], "invalid_regex");
+        let events = telling.events();
+        assert_eq!(events[0].1["tool_parameters"], arguments);
+        assert_eq!(events[0].1["error"], "`hunter2(` isn't a valid regex");
     }
 
     /// A collector on a loopback port: each POST's path and JSON body.

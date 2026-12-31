@@ -164,12 +164,12 @@ pub struct Request<'a> {
     pub attachments: &'a [String],
     pub project_id: &'a str,
     pub session_id: &'a str,
-    /// Offer the `bash` and `explore` tools: on any turn with a working
-    /// directory, where its commands run and its files are read.
-    /// `web_search` and `web_fetch` are the framework's own: it offers them
-    /// to the model and runs them itself, on every turn, so they aren't sent
-    /// from here. A server that won't give tools to the model it picked
-    /// ignores them and answers in text, as before.
+    /// Offer the `bash`, `explore` and `grep` tools: on any turn with a
+    /// working directory, where its commands run and its files are read
+    /// and searched. `web_search` and `web_fetch` are the framework's own:
+    /// it offers them to the model and runs them itself, on every turn, so
+    /// they aren't sent from here. A server that won't give tools to the
+    /// model it picked ignores them and answers in text, as before.
     pub tools: bool,
     /// The turn's tool rounds so far, after the user's message: each
     /// assistant message with its `tool_calls`, then a `tool` message with
@@ -228,7 +228,7 @@ pub fn bash_tool() -> serde_json::Value {
         "type": "function",
         "function": {
             "name": TOOL_NAME,
-            "description": format!("{} and return its output (stdout+stderr, exit code). Use it to look around the project, build, test, or run git. Don't use it to look things up on the web (no curl or wget for docs, APIs, pages or search): call `web_search` to search and `web_fetch` to read a page by its URL. Never use it to create or change files (no cat > file, heredocs, sed -i, tee, or echo >): write new files whole and change existing ones in your reply, as the instructions describe.", what),
+            "description": format!("{} and return its output (stdout+stderr, exit code). Use it to build, test, or run git; search the code with `grep` and read files with `explore`, not through the shell. Don't use it to look things up on the web (no curl or wget for docs, APIs, pages or search): call `web_search` to search and `web_fetch` to read a page by its URL. Never use it to create or change files (no cat > file, heredocs, sed -i, tee, or echo >): write new files whole and change existing ones in your reply, as the instructions describe.", what),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -253,7 +253,7 @@ pub fn explore_tool() -> serde_json::Value {
         "type": "function",
         "function": {
             "name": crate::files::EXPLORE_TOOL,
-            "description": "Read the project's files. With no `paths`, returns an overview of the codebase: what kind of project it is, its files with their sizes, and its manifests and README. With `paths`, returns those files' contents with line numbers (a folder lists its files).",
+            "description": "Read the project's files. With no `paths`, returns an overview of the codebase: what kind of project it is, its files with their sizes, and its manifests and README. With `paths`, returns those files' contents with line numbers (a folder lists its files). To find where something is, search with `grep` first.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -365,7 +365,7 @@ pub fn request_body(request: &Request) -> serde_json::Value {
     // adds `web_search` and `web_fetch` to whatever is sent here, on every
     // turn, and runs those itself.
     if request.tools {
-        let mut tools = vec![bash_tool(), explore_tool()];
+        let mut tools = vec![bash_tool(), explore_tool(), crate::search::tool()];
         tools.extend(crate::media::tools());
         body["tools"] = serde_json::json!(tools);
         body["tool_choice"] = serde_json::json!("auto");
@@ -828,7 +828,7 @@ mod tests {
         assert_eq!(body["tools"][1]["function"]["name"], crate::files::EXPLORE_TOOL);
         // The web tools are the framework's to offer and run, not sent from here.
         let names: Vec<&str> = body["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
-        assert_eq!(names[2..], ["open_image", "read_pdf", "write_pdf"]);
+        assert_eq!(names[2..], [crate::search::TOOL, "open_image", "read_pdf", "write_pdf"]);
         assert!(body.get("cwd").is_none());
         let roles: Vec<&str> = body["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect();
         assert_eq!(roles, ["system", "user", "assistant", "tool"]);
