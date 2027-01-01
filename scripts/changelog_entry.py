@@ -2,12 +2,14 @@
 """
 Turn a release's git log into a changelog entry for smartloop.ai.
 
-Used by .github/workflows/changelog.yml, in two halves with Copilot between:
+Used by .github/workflows/changelog.yml, with Copilot between the first two:
 
     changelog_entry.py prompt --version 1.0.118 > prompt.txt
     copilot -p "$(cat prompt.txt)" -s > reply.txt
     changelog_entry.py parse --version 1.0.118 --date 2026-12-25 reply.txt > entry.json
+    changelog_entry.py notes --body body.md entry.json > notes.md
 
+`notes` puts the entry above the notes the GitHub release already has.
 `parse` refuses anything that isn't a well-formed entry or that names
 something internal: the page is public and nobody reads the entry first.
 
@@ -27,6 +29,9 @@ MAX_BODY_CHARS = 900
 MAX_CHANGES = 10
 MAX_TEXT_CHARS = 240
 TYPES = ("new", "improved", "fixed")
+
+# Ends the entry in a release's notes, so that writing it again replaces it.
+NOTES_END = "<!-- end of changelog entry -->"
 
 # Commits that say nothing to someone using the app.
 SKIP = re.compile(r"^(Bump |Merge )", re.I)
@@ -117,6 +122,17 @@ def parse(reply, version, date):
     return entry
 
 
+def notes(entry, body):
+    """The release's notes: the entry, then what was there before it."""
+    parts = [entry["summary"]]
+    for kind in TYPES:
+        items = [f"- {c['text']}" for c in entry["changes"] if c["type"] == kind]
+        if items:
+            parts.append(f"## {kind.capitalize()}\n\n" + "\n".join(items))
+    rest = body.split(NOTES_END, 1)[-1].strip()
+    return "\n\n".join(parts + [NOTES_END] + ([rest] if rest else []))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Build a changelog entry from the git log.")
     sub = parser.add_subparsers(dest="step", required=True)
@@ -127,11 +143,17 @@ def main():
     q.add_argument("--version", required=True)
     q.add_argument("--date", required=True)
     q.add_argument("reply")
+    n = sub.add_parser("notes")
+    n.add_argument("--body", required=True, help="File with the release's current notes")
+    n.add_argument("entry")
     args = parser.parse_args()
 
     if args.step == "prompt":
         log = release_log(args.version, args.head or f"v{args.version}")
         print(PROMPT.format(version=args.version, most=MAX_CHANGES, log=log))
+        return
+    if args.step == "notes":
+        print(notes(json.loads(Path(args.entry).read_text()), Path(args.body).read_text()))
         return
     try:
         entry = parse(Path(args.reply).read_text(), args.version, args.date)
