@@ -1,11 +1,12 @@
 name: Changelog
 
-# Writes a release's entry on smartloop.ai/changelog/docent: Copilot turns the git log
-# since the last release into plain language, and the website adds it to the
-# page. The last step of a release (release.yml calls it once the version is
-# live), and on demand to write one again. A failure here never holds up a
-# release. A pull request that changes any of this writes an entry for the
-# latest release without publishing it.
+# Writes a release's entry on smartloop.ai/changelog/docent and at the top of its
+# GitHub release page: Copilot turns the git log since the last release into
+# plain language, and the website adds it to its page. The last step of a
+# release (release.yml calls it once the version is live), and on demand to
+# write one again. A failure here never holds up a release. A pull request that
+# changes any of this writes an entry for the latest release without publishing
+# it.
 #
 # Needs two secrets: COPILOT_GITHUB_TOKEN and WEBSITE_DISPATCH_TOKEN.
 
@@ -26,8 +27,9 @@ on:
       - .github/workflows/changelog.yml
       - scripts/changelog_entry.py
 
+# Write, to edit the release's notes.
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   changelog:
@@ -69,6 +71,7 @@ jobs:
       # No tools are allowed, so whatever a commit message says, all Copilot
       # can do is answer. An answer that isn't a clean entry is asked for again.
       - name: Write the entry with Copilot
+        id: entry
         env:
           # A personal token with only the Copilot Requests permission: the
           # organization has no Copilot plan. It stops working when it expires.
@@ -91,9 +94,20 @@ jobs:
           echo "::error::Copilot gave no usable entry for $VERSION. Run the Changelog workflow again, or add it to the website by hand."
           exit 1
 
+      # Above GitHub's generated notes. Writing an entry again replaces the old one.
+      - name: Add it to the release page
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          gh release view "v$VERSION" --json body --jq .body > "$RUNNER_TEMP/body.md"
+          python3 scripts/changelog_entry.py notes --body "$RUNNER_TEMP/body.md" "$RUNNER_TEMP/entry.json" > "$RUNNER_TEMP/notes.md"
+          gh release edit "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+
       # The website adds the entry and deploys (its changelog.yml).
       - name: Send it to smartloop.ai
-        if: github.event_name != 'pull_request'
+        if: ${{ !cancelled() && steps.entry.outcome == 'success' && github.event_name != 'pull_request' }}
         env:
           GH_TOKEN: ${{ secrets.WEBSITE_DISPATCH_TOKEN }}
         run: |
