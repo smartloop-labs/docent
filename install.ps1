@@ -6,6 +6,8 @@
 #   SMARTLOOP_CLI_VERSION      Version to install (default: latest release)
 #   SMARTLOOP_CLI_INSTALL_DIR  Install directory (default: $CARGO_HOME\bin when a
 #                              Rust toolchain is present, else $HOME\.smartloop\bin)
+#   SMARTLOOP_NO_LANTERN       Set to 1 to leave out Lantern, the tray app that
+#                              runs the agent Docent and Docent Studio share
 
 $ErrorActionPreference = 'Stop'
 
@@ -145,6 +147,22 @@ try {
     Remove-Item -Path (Join-Path $InstallDir 'smartloop.exe') -Force -ErrorAction SilentlyContinue
 
     Write-Host "${GREEN}Installed${NC} $(Join-Path $InstallDir 'docent.exe')"
+
+    # Lantern, which the archive carries: it installs itself for the user, keeps
+    # a newer one another app brought, and starts at login. docent works without
+    # it, so it never fails the install.
+    $lantern = Join-Path $tmp "$name\lantern.exe"
+    if ((Test-Path $lantern) -and -not $env:SMARTLOOP_NO_LANTERN) {
+        try {
+            # Not -Wait, which would also wait for the tray it starts.
+            $setup = Start-Process -FilePath $lantern -ArgumentList 'install' -PassThru
+            $null = $setup.Handle  # or ExitCode stays empty
+            if (-not $setup.WaitForExit(60000) -or $setup.ExitCode -ne 0) { throw "exit code $($setup.ExitCode)" }
+            Write-Host "${MUTED}Lantern runs the agent from the system tray${NC}"
+        } catch {
+            Write-Host "${MUTED}Lantern, the tray app, was not installed: $_${NC}"
+        }
+    }
 
     Write-Host "${MUTED}Processing triggers for docent ($version) ...$NC"
 

@@ -945,7 +945,12 @@ fn process_tree(system: &System, root: Pid) -> Vec<Pid> {
 /// `docent agent stop`: stop the agent by its pid.
 pub fn stop() {
     let Some(pid) = find_agent(&processes()) else {
-        eprintln!("Agent is not running");
+        // Lantern would only start it again.
+        if fixed_port().or_else(bound_port).is_some() && is_healthy(&Client::new(), &crate::base_url()) {
+            eprintln!("Another app runs this agent; stop it there (Lantern's icon in the system tray)");
+        } else {
+            eprintln!("Agent is not running");
+        }
         return;
     };
     kill_agent(pid);

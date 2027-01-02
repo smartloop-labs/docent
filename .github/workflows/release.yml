@@ -268,6 +268,11 @@ jobs:
               ;;
           esac
 
+      # The tray app that runs the agent Docent and Docent Studio share; the
+      # installers set it up. Ready-made, and signed below with docent.
+      - name: Add Lantern
+        run: packaging/lantern/fetch.sh "${{ matrix.target }}" "dist/${NAME}"
+
       - name: Verify
         run: |
           set -euo pipefail
@@ -341,11 +346,12 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
-          BIN="dist/${NAME}/docent"
-          codesign --force --options runtime --timestamp \
-            --entitlements packaging/macos/entitlements.plist \
-            --sign "$APPLE_DEVELOPER_ID" "$BIN"
-          codesign --verify --strict --verbose=2 "$BIN"
+          for BIN in "dist/${NAME}/docent" "dist/${NAME}/lantern"; do
+            codesign --force --options runtime --timestamp \
+              --entitlements packaging/macos/entitlements.plist \
+              --sign "$APPLE_DEVELOPER_ID" "$BIN"
+            codesign --verify --strict --verbose=2 "$BIN"
+          done
           ditto -c -k --keepParent "dist/${NAME}" notarize.zip
           # notarytool exits 0 on an Invalid verdict too; check the status.
           xcrun notarytool submit notarize.zip \
@@ -361,7 +367,7 @@ jobs:
           rm -f notarize.zip notarize.json
 
       # Smart App Control and WDAC block an unsigned executable outright, so
-      # docent.exe and every bundled DLL are Authenticode-signed.
+      # docent.exe, lantern.exe and every bundled DLL are Authenticode-signed.
       - name: Azure login (OIDC)
         if: runner.os == 'Windows'
         uses: azure/login@v2
@@ -388,9 +394,11 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $sig = Get-AuthenticodeSignature "dist/$env:NAME/docent.exe"
-          Write-Host "docent.exe: $($sig.Status) - $($sig.SignerCertificate.Subject)"
-          if ($sig.Status -ne 'Valid') { throw "signature is $($sig.Status), expected Valid" }
+          foreach ($exe in 'docent.exe', 'lantern.exe') {
+            $sig = Get-AuthenticodeSignature "dist/$env:NAME/$exe"
+            Write-Host "${exe}: $($sig.Status) - $($sig.SignerCertificate.Subject)"
+            if ($sig.Status -ne 'Valid') { throw "$exe's signature is $($sig.Status), expected Valid" }
+          }
 
       - name: Smoke test project agents
         if: runner.os == 'macOS'
