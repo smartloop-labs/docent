@@ -7,6 +7,8 @@
 #   SMARTLOOP_CLI_VERSION      Version to install (default: latest release)
 #   SMARTLOOP_CLI_INSTALL_DIR  Install directory (default: $CARGO_HOME/bin when a
 #                              Rust toolchain is present, else ~/.local/bin)
+#   SMARTLOOP_NO_LANTERN       Set to 1 to leave out Lantern, the tray app that
+#                              runs the agent Docent and Docent Studio share
 set -eu
 
 REPO="smartloop-ai/docent"
@@ -293,6 +295,25 @@ setup_path() {
     add_to_path "$config_file" "$path_command"
 }
 
+# Lantern, which the archive carries: it installs itself for the user, keeps a
+# newer one another app brought, and starts at login. Without a desktop there
+# is no tray, and docent runs the agent itself.
+install_lantern() {
+    local lantern="$1/lantern${EXE}" out
+    [ -f "$lantern" ] && [ -z "${SMARTLOOP_NO_LANTERN:-}" ] || return 0
+    case "$OS" in
+        unknown-linux-gnu) [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || return 0 ;;
+        *) [ -z "${SSH_CONNECTION:-}" ] || return 0 ;;
+    esac
+    chmod 755 "$lantern"
+    # docent works without it, so it never fails the install.
+    if out="$("$lantern" install 2>&1)"; then
+        say "${MUTED}Lantern runs the agent from the system tray${NC}"
+    else
+        say "${MUTED}Lantern, the tray app, was not installed: ${out}${NC}"
+    fi
+}
+
 print_banner() {
     say ""
     if [ -n "$LOGO" ]; then
@@ -396,6 +417,8 @@ install_docent() {
         mkdir -p "$data_dir"
         rm -rf "$payload"
         cp -R "${TMP_DIR}/${name}" "$payload"
+        # Lantern installs itself elsewhere, below.
+        rm -f "${payload}/lantern"
         chmod 755 "${payload}/${BIN_NAME}"
         ln -sf "${payload}/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
         # Earlier versions' folders are no longer referenced.
@@ -442,6 +465,7 @@ install_docent() {
     fi
 
     say "${GREEN}Installed${NC} ${INSTALL_DIR}/${BIN_NAME}"
+    install_lantern "${TMP_DIR}/${name}"
 
     if [ "$OS" = "pc-windows-msvc" ]; then
         say "${MUTED}Processing triggers for docent (${VERSION}) ...${NC}"

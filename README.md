@@ -29,6 +29,11 @@ Installs to `~/.local/bin` (`%USERPROFILE%\.smartloop\bin` on Windows) and
 adds it to your `PATH`; open a new terminal to pick it up. Set
 `SMARTLOOP_CLI_VERSION` to pin a release.
 
+It also installs Lantern, the tray app that runs the agent Docent and Docent
+Studio share and starts at login (turn that off in its menu). Without a desktop
+it is left out and docent runs the agent itself; `SMARTLOOP_NO_LANTERN=1` leaves
+it out anywhere.
+
 Builds for macOS (Apple Silicon), Linux (x86_64, aarch64) and Windows
 (x86_64), with GPU inference through Metal or Vulkan.
 
