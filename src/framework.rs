@@ -657,16 +657,63 @@ fn model_name_in(message: &str) -> Option<String> {
 /// The agent this process started, if it did; 0 when it didn't.
 static LAUNCHED: AtomicU32 = AtomicU32::new(0);
 
+/// What this CLI calls itself to the agent.
+const CLIENT_NAME: &str = "Docent";
+/// How often the TUI registers again, for when the agent was replaced.
+const REGISTER_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Tell the agent this process uses it, so that no other program stops it
+/// meanwhile. False when it doesn't answer, or is from before clients
+/// registered. It notices by itself when this process ends.
+fn register(client: &Client, base_url: &str) -> bool {
+    client
+        .put(format!("{}/v1/clients/{}", base_url, std::process::id()))
+        .json(&serde_json::json!({ "name": CLIENT_NAME }))
+        .timeout(Duration::from_secs(3))
+        .send()
+        .is_ok_and(|r| r.status().is_success())
+}
+
+/// Stay registered with the local agent for as long as this process runs.
+pub fn stay_registered(client: Client) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        std::thread::spawn(move || {
+            loop {
+                register(&client, &crate::base_url());
+                std::thread::sleep(REGISTER_INTERVAL);
+            }
+        });
+    });
+}
+
+/// Whether a program other than this one is registered with the agent, such
+/// as the studio app. False for an agent from before clients registered.
+fn other_clients(client: &Client, base_url: &str) -> bool {
+    let listed: Option<serde_json::Value> = client
+        .get(format!("{}/v1/clients", base_url))
+        .timeout(Duration::from_secs(3))
+        .send()
+        .ok()
+        .filter(|r| r.status().is_success())
+        .and_then(|r| r.json().ok());
+    listed.is_some_and(|l| {
+        l["clients"]
+            .as_array()
+            .is_some_and(|all| all.iter().any(|c| c["pid"].as_u64() != Some(std::process::id().into())))
+    })
+}
+
 /// Stop the agent this process started, as the TUI does on the way out,
-/// unless another CLI session is still open to use it. One that was already
+/// unless another CLI session or another program is still using it. One that was already
 /// running, or that lost the port race to another, is left alone.
-pub fn stop_launched() -> bool {
+pub fn stop_launched(client: &Client) -> bool {
     let launched = LAUNCHED.swap(0, Ordering::SeqCst);
     let system = processes();
     let Some(pid) = find_agent(&system).filter(|pid| launched != 0 && pid.as_u32() == launched) else {
         return false;
     };
-    if other_sessions(&system, pid) {
+    if other_sessions(&system, pid) || other_clients(client, &crate::base_url()) {
         return false;
     }
     kill_agent(pid);
@@ -766,8 +813,10 @@ fn await_agent(list: &mut dyn Steps, step: usize, client: &Client, mut child: Op
             // Lost a race for the port: the studio app (or another CLI)
             // started an agent at the same moment, so ours could not bind.
             // Theirs coming up is as good as ours; with none left, fail.
+            // An agent that found another on this home says so and exits 0,
+            // so look at that one's health before giving up.
             child = None;
-            if agent_pid().is_none() {
+            if !status.success() && agent_pid().is_none() {
                 list.fail(
                     step,
                     format!("Agent exited before becoming healthy ({}); see {}", status, log_path.display()),
@@ -960,6 +1009,64 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
+
+    /// Answer one request with `status` and `body`; returns the base URL and
+    /// the request line it got.
+    fn answer_once(status: &'static str, body: String) -> (String, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header.trim().is_empty() {
+                    break;
+                }
+                if let Some(n) = header.to_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            request
+        });
+        (url, served)
+    }
+
+    #[test]
+    fn registers_as_this_process() {
+        let (url, served) = answer_once("200 OK", "{}".into());
+        assert!(register(&Client::new(), &url));
+        assert!(served.join().unwrap().starts_with(&format!("PUT /v1/clients/{} ", std::process::id())));
+
+        let (url, _served) = answer_once("404 Not Found", "{}".into());
+        assert!(!register(&Client::new(), &url), "an agent from before clients registered");
+    }
+
+    #[test]
+    fn only_other_programs_keep_the_agent() {
+        let me = std::process::id();
+        let others = |body: serde_json::Value| {
+            let (url, _served) = answer_once("200 OK", body.to_string());
+            other_clients(&Client::new(), &url)
+        };
+        assert!(!others(serde_json::json!({"clients": []})));
+        assert!(!others(serde_json::json!({"clients": [{"pid": me, "name": "Docent"}]})));
+        assert!(others(serde_json::json!({"clients": [{"pid": me}, {"pid": me + 1, "name": "Docent Studio"}]})));
+
+        let (url, _served) = answer_once("404 Not Found", "{}".into());
+        assert!(!other_clients(&Client::new(), &url));
+    }
 
     #[test]
     fn an_agent_in_another_home_is_not_ours() {

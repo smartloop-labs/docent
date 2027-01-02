@@ -129,9 +129,9 @@ pub fn run(client: &Client, prompt: Option<String>, project: Option<String>, ses
     crate::herdr::release();
     crate::telemetry::session_end("quit");
     crate::telemetry::shutdown();
-    // An agent this session started goes with it, unless another session
-    // still uses it.
-    if crate::is_local() && framework::stop_launched() {
+    // An agent this session started goes with it, unless another session or
+    // the studio app still uses it.
+    if crate::is_local() && framework::stop_launched(client) {
         eprintln!("Stopped the agent this session started");
     }
     match result {
@@ -2429,6 +2429,9 @@ impl App {
         self.spawn(|client, tx| {
             let mut list = Remote::new(tx.clone(), AppEvent::Setup);
             let result = framework::prepare(&mut list, &client, &crate::base_url(), crate::is_local());
+            if result.is_ok() && crate::is_local() {
+                framework::stay_registered(client);
+            }
             let _ = tx.send(AppEvent::SetupDone(result));
         });
     }
